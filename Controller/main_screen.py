@@ -44,14 +44,32 @@ class MainScreenController:
         self.view.app.status = self.model.get_status(jid)
         self.view.app.screens_manager.current = "chat screen"
 
+    def show_gap_report(self, *args):
+        """Open the phone-vs-archive gap report."""
+        gap_screen = self.view.screens_manager.get_screen('gap screen')
+        self.view.app.screens_manager.current = 'gap screen'
+        gap_screen.controller.on_enter()
+
     def clear_session(self):
         for screen in View.screens.screens:
             if screen == 'login screen':
                 continue
-            self.view.screens_manager.remove_widget(self.view.screens_manager.get_screen(screen))
+            widget = self.view.screens_manager.get_screen(screen)
+            # Let a screen drop anything it owns (the gap screen may hold a
+            # temporary copy of the archive) before it is torn down.
+            controller = getattr(widget, 'controller', None)
+            # `controller is not self` matters: this method is itself a
+            # clear_session, and the loop visits the main screen too.
+            if (controller is not None and controller is not self
+                    and hasattr(controller, 'clear_session')):
+                controller.clear_session()
+            self.view.screens_manager.remove_widget(widget)
 
     def log_out(self, *args):
         print('Logging out ...')
         self.view.app.screens_manager.current = 'login screen'
         # clear
         self.clear_session()
+        # Destroy the decrypted plaintext this session produced -- a logged
+        # out session must not leave a readable database behind.
+        self.view.app.release_store()

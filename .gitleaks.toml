@@ -1,0 +1,205 @@
+# Secret + PII scan config for whatsapp-msgstore-viewer.
+#
+# This repository is PUBLIC and its subject matter is WhatsApp backup
+# decryption, so the material it must never contain is specific:
+#
+#   1. a 64-hex WhatsApp end-to-end backup key (32 bytes, hex-encoded);
+#   2. bytes pasted out of a real msgstore.db.crypt14/15 -- a real crypt15
+#      protobuf header embeds the account's ``jid_suffix`` (digits of the
+#      owner's phone number) and the device's exact app build;
+#   3. a Romanian phone number or IBAN;
+#   4. a WhatsApp JID carrying a full-length real phone number.
+#
+# Design notes
+# ------------
+# * Fail-closed. Nothing is allowlisted by directory just because it is
+#   "test code" -- the leak this config was written in response to was a
+#   real key sitting in tests/test_cli.py and tests/test_decryptor.py.
+# * Test fixtures must be GENERATED, not pasted. See
+#   tests/fixtures/synthetic_backup.py: it builds crypt14/crypt15 headers
+#   that reproduce the real wire layout byte-for-byte while containing no
+#   real bytes. That is why the hex-literal rules below are allowed to be
+#   aggressive inside tests/ and docs/ -- correct fixtures have no long hex
+#   literals at all.
+# * Synthetic constants must be VISIBLY synthetic. A random-looking
+#   synthetic key is indistinguishable from a real one to any scanner (and
+#   to any reviewer), so the allowlist recognises patterned placeholders
+#   only. Adding a random-looking constant is expected to fail this scan;
+#   the fix is to use a patterned value, not to widen the allowlist.
+#
+# Run (working tree, what a pre-push / CI lane should use):
+#   gitleaks dir . --config .gitleaks.toml --redact --no-banner
+# Run (full history, before the first push of a rewritten branch):
+#   gitleaks git . --config .gitleaks.toml --redact --no-banner
+#
+# --redact is mandatory in CI: without it a finding prints the secret into
+# the build log, which is usually more public than the repo.
+
+title = "whatsapp-msgstore-viewer secret & PII scan"
+
+[extend]
+# Keep gitleaks' built-in provider rules (AWS, GitHub, Slack, private keys,
+# generic high-entropy assignments) and add the repo-specific ones below.
+useDefault = true
+
+# ---------------------------------------------------------------------------
+# 1. WhatsApp E2E backup key / long pasted hex blob (whole repo)
+# ---------------------------------------------------------------------------
+[[rules]]
+id = "wa-e2e-key-or-hex-blob"
+description = "Bare 64+ char hex literal: WhatsApp E2E backup key, or bytes pasted from a real backup"
+regex = '''(?i)\b([0-9a-f]{64,})\b'''
+secretGroup = 1
+tags = ["whatsapp", "key", "pii"]
+
+  [rules.allowlist]
+  # Patterned placeholders only -- see "Design notes" above.
+  regexes = [
+    '''(?i)^(?:deadbeef)+$''',   # tests/fixtures/synthetic_backup.SYNTHETIC_E2E_KEY_HEX
+    '''(?i)^(?:ab)+$''',         # tests/fixtures/synthetic_backup.WRONG_E2E_KEY_HEX
+    '''(?i)^(?:cafebabe)+$''',
+    '''^0+$''',                  # README / docs "use your own key" placeholder
+    '''(?i)^f+$''',
+
+  # The ONLY exact-value entries in this config, and the only findings that
+  # cannot be fixed by patterning the constant: two HMAC-SHA256 known-answer
+  # digests in tests/test_decryptor_paths.py. A KAT's whole value is that the
+  # expected output is FROZEN -- re-deriving it live would make the test drift
+  # along with the implementation it is supposed to pin -- and a SHA-256 output
+  # is maximum-entropy by construction, so no "use a patterned value" fix
+  # exists. Allowlisted by exact digest rather than by file or by pattern, so
+  # ANY other long hex literal in that file still fires.
+  #
+  # Backed by a test, not just by this comment:
+  # tests/test_decryptor_paths.py::test_this_file_contains_no_key_shaped_literal
+  # asserts the set of 64-hex literals in that file is exactly these two, and
+  # tests/test_cli_paths.py::test_every_long_hex_literal_in_this_file_is_declared_synthetic
+  # does the same there. Measured: planting any other 64-hex digest in either
+  # file turns BOTH the gitleaks rule and the in-file guard red.
+  #   derived from "deadbeef" * 8  (SYNTH_MAIN_KEY)
+  #   derived from "ff" * 32       (WRONG_MAIN_KEY)
+    '''(?i)^dd4726d4300d189536239e79246358eb75ee702dff6aa272c0b57d884cfd9559$''',
+    '''(?i)^9ecdfccb73a7479bf1a46102795bf00dbd709f26247e375bd0ae7586e8e1a17d$''',
+  ]
+  paths = [
+    # Vendored third-party project (ElDavoo/WhatsApp-Crypt14-Crypt15-Decrypter).
+    # Its README ships the upstream author's own usage example; it is not
+    # this repository's data and is not ours to rewrite.
+    '''^decryption/dbs/WhatsAppCrypt14Crypt15Decrypter/README\.md$''',
+  ]
+
+# ---------------------------------------------------------------------------
+# 2. Pasted binary in tests/ and docs/ (stricter: 32+ hex chars = 16+ bytes)
+# ---------------------------------------------------------------------------
+# A 16-byte GCM trailer or IV lifted from a real backup is only 32 hex
+# chars, so rule 1's 64-char floor misses it. It also catches a key written
+# as a split literal (e.g. "<32 hex>" * 2), which rule 1 cannot see.
+[[rules]]
+id = "wa-pasted-binary-in-tests-or-docs"
+description = "32+ char hex literal under tests/ or docs/ -- fixtures must be generated, not pasted from a real backup"
+regex = '''(?i)\b([0-9a-f]{32,})\b'''
+secretGroup = 1
+path = '''^(?:tests|docs)/'''
+tags = ["whatsapp", "fixture", "pii"]
+
+  [rules.allowlist]
+  regexes = [
+    '''(?i)^(?:deadbeef)+$''',
+    '''(?i)^(?:ab)+$''',
+    '''(?i)^(?:cafebabe)+$''',
+    '''^0+$''',
+    '''(?i)^f+$''',
+    '''(?i)^(?:0123456789abcdef)+$''',
+    # Same two frozen KAT digests as rule 1 -- see the note there.
+    '''(?i)^dd4726d4300d189536239e79246358eb75ee702dff6aa272c0b57d884cfd9559$''',
+    '''(?i)^9ecdfccb73a7479bf1a46102795bf00dbd709f26247e375bd0ae7586e8e1a17d$''',
+  ]
+
+# ---------------------------------------------------------------------------
+# 3. Romanian phone number
+# ---------------------------------------------------------------------------
+[[rules]]
+id = "ro-mobile-number"
+description = "Romanian mobile number (bare 9-digit, 0-prefixed, or +40)"
+# The leading alternation is load-bearing and RE2-shaped. The first version of
+# this rule was `(?:\+?40|0)?\b(7[0-9]{8})\b`, which could ONLY ever match the
+# bare 9-digit form: `\b` there sits at a digit-digit junction (between the
+# prefix and the leading 7), which is never a word boundary, so whenever the
+# optional prefix actually matched, the rule failed -- silently missing the two
+# formats its own description claims to cover. Proven by planted corpus: bare
+# FIRED, 07xxxxxxxx did NOT, +407xxxxxxxx did NOT.
+#
+# `(?:\+|\b)` fixes it without lookbehind (gitleaks is Go/RE2: no lookbehind,
+# no lookahead). It anchors on the literal `+` for the +40 form and on a word
+# boundary for the bare / 0- / 40- forms, so all four match, while the trailing
+# `\b` still prevents matching a 9-digit slice of a longer digit run.
+regex = '''(?:\+|\b)(?:40|0)?(7[0-9]{8})\b'''
+secretGroup = 1
+# A real subscriber number uses 6-8 distinct digits (Shannon entropy ~2.5-3.0
+# over 9 characters). Patterned test placeholders such as 700000001 or
+# 712121212 use 2-3 distinct digits and land near 0.5-1.6, so this floor
+# clears the placeholders without being able to hide a real number.
+# RE2 has no backreferences, so "few distinct digits" cannot be expressed as
+# a regex; entropy is the only way to say it.
+entropy = 2.2
+tags = ["pii", "phone"]
+
+  [rules.allowlist]
+  regexes = [
+    '''^7(?:0{8}|1{8}|2{8}|3{8}|4{8}|5{8}|6{8}|7{8}|8{8}|9{8})$''',
+    '''^700000000$''',
+    '''^712345678$''',
+  ]
+
+# ---------------------------------------------------------------------------
+# 4. Romanian IBAN
+# ---------------------------------------------------------------------------
+[[rules]]
+id = "ro-iban"
+description = "Romanian IBAN (RO + 2 check digits + 4-char bank code + 16 alphanumerics)"
+regex = '''\b(RO[0-9]{2}[A-Z]{4}[A-Z0-9]{16})\b'''
+secretGroup = 1
+tags = ["pii", "financial"]
+
+# ---------------------------------------------------------------------------
+# 5. WhatsApp JID holding a full-length phone number
+# ---------------------------------------------------------------------------
+# Test data should use short or named JIDs ("alice@s.whatsapp.net",
+# "1234@s.whatsapp.net"); a 9-15 digit user part is a real subscriber.
+[[rules]]
+id = "wa-jid-real-number"
+description = "WhatsApp JID whose user part is a full-length (9-15 digit) phone number"
+# Group 1 is the digits ONLY (not the @domain): the domain is constant text
+# and would inflate the entropy score of an otherwise patterned placeholder.
+regex = '''\b([0-9]{9,15})(?:-[0-9]{9,12})?@(?:s\.whatsapp\.net|g\.us|c\.us)'''
+secretGroup = 1
+# Same reasoning as ro-mobile-number above.
+entropy = 2.2
+tags = ["pii", "whatsapp", "jid"]
+
+  [rules.allowlist]
+  regexes = [
+    # Upstream docstring examples in dbs/abstract_db.py.
+    '''^12345678[0-9]$''',
+  ]
+
+# ---------------------------------------------------------------------------
+# Global allowlist: build output, vendored binaries, local venvs
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "Non-source paths: build artefacts, local virtualenvs, binary assets"
+paths = [
+  '''(?:^|/)wmv-venv/''',
+  '''(?:^|/)\.venv/''',
+  '''(?:^|/)build/''',
+  '''(?:^|/)dist/''',
+  '''(?:^|/)__pycache__/''',
+  '''(?:^|/)\.pytest_cache/''',
+  '''(?:^|/)\.ruff_cache/''',
+  '''(?:^|/)\.serena/''',
+  '''^build_log\.txt$''',
+  '''\.(?:png|jpe?g|gif|ico|ttf|otf|woff2?|pyc|so|dll|exe|pdf|zip|gz)$''',
+  '''\.(?:db|crypt12|crypt14|crypt15)$''',
+  # This config documents the shapes it hunts for; it holds no secrets.
+  '''^\.gitleaks\.toml$''',
+]

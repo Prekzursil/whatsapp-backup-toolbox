@@ -16,7 +16,14 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: OS Independent",
 ]
-requires-python = ">=3.8"
+# 3.11 is the real floor, not an aspiration:
+#   * dbs/abstract_db.py opens an in-memory store with
+#     sqlite3.Connection.deserialize, which only exists on CPython 3.11+;
+#   * the pinned protobuf 5.29.6 / pycryptodomex 3.19.1 target a modern
+#     interpreter, and nothing in this repo has ever been run on 3.8.
+# The previous ">=3.8" was a stale inherited claim that nothing verified.
+# CI gates on 3.12; development happens on 3.12-3.14.
+requires-python = ">=3.11"
 
 # Dependencies from requirements.txt
 # Note: This is a temporary solution. You might want to move these to pyproject.toml
@@ -35,10 +42,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Mirror of requirements-dev.txt (which is the copy CI installs and carries the
+# full rationale). Keep the two in sync when either changes.
 dev = [
-    "black",
-    "flake8",
-    "pytest",
+    "pytest>=8",
+    "pytest-cov>=5",
+    "black~=26.10",
+    "ruff>=0.15,<0.16",
+    "bandit>=1.8",
+    "flake8>=7",
 ]
 
 [project.scripts]
@@ -46,15 +58,128 @@ wmv = "main:run"
 
 [tool.setuptools]
 package-dir = { "" = "." }
-packages = ["dbs"]
+# Every package the app actually imports. This used to read `packages = ["dbs"]`
+# alone, while [project.scripts] points `wmv` at the top-level `main` module --
+# so a NON-editable `pip install .` shipped neither `main.py` nor `wv.py` nor
+# `Utility/`, and the installed console script could not start. `pip install -e .`
+# hid the defect because an editable install puts the project root on sys.path.
+# Discovered rather than listed: an explicit list went stale the moment a new
+# View subpackage was added, and the original `packages = ["dbs"]` shipped
+# neither dbs.v1/v2/v3 nor Utility nor the top-level modules -- proven by
+# building the wheel and looking inside it.
+# (declared as [tool.setuptools.packages.find] below)
+# Top-level single-file modules; `main` is the console-script entry point and
+# `wv` is the CLI, so both must be installed, not just importable from a
+# source checkout.
+py-modules = ["main", "wv", "version"]
 
 [tool.setuptools.package-data]
 "*" = ["assets/fonts/*", "View/*.kv"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+exclude = [
+    "tests*", "build*", "dist*", "wmv-venv*",
+    "docs*", "scripts*", "assets*", "about*", "credits*",
+]
 
 [tool.setuptools.dynamic]
 version = {attr = "version.__version__"}
 
 [tool.black]
 line-length = 88
-target-version = ['py38']
+target-version = ['py311']   # must track project.requires-python above
 include = '\.pyi?$'
+
+# ---------------------------------------------------------------------------
+# Coverage
+# ---------------------------------------------------------------------------
+# This is the ONLY coverage configuration in the repo: there is deliberately no
+# .coveragerc and no [coverage:*] block in setup.cfg/tox.ini, so there is a
+# single place to change and nothing can silently win a precedence fight.
+#
+# The coverage-GATED app surface is exactly:
+#     Utility/reconciler.py  Utility/acquisition.py  Utility/decryptor.py
+#     Utility/Utils.py       Utility/observer.py     wv.py
+#
+# It is expressed as `source = ["."]` plus the `omit` subtraction below, NOT as
+# a list of the six files. That is deliberate and was measured, not guessed:
+#
+#   * `source` must name a DIRECTORY (or an importable package) for coverage to
+#     walk the tree and report a gated module that no test imported -- at 0%,
+#     which fails the gate loudly -- instead of silently dropping it. Both
+#     `source = ["Utility", "wv"]` and `source = ["Utility", "wv.py"]` were
+#     tried and BOTH silently omit wv.py from the report entirely: a top-level
+#     module name is not resolvable when coverage starts (under `python -I` the
+#     cwd is not on sys.path), and a bare file path in `source` is ignored.
+#     That would have left the CLI able to drop to 0% with the gate still green.
+#
+#   * Subtracting with `omit` therefore fails SAFE: anything new is measured by
+#     default and has to be consciously excluded, rather than a new module
+#     having to be consciously added before it counts.
+#
+# The legacy Kivy GUI (main.py, View/, Controller/, Model/, dbs/, decryption/,
+# libs/) is NOT in the gate and is tracked separately. Do not delete entries
+# from `omit` to make the number look better -- that inflates the gate without
+# testing anything.
+[tool.coverage.run]
+branch = true
+relative_files = true
+source = ["."]
+omit = [
+    # legacy Kivy GUI -- out of the gate, tracked separately
+    "main.py",
+    "run_wmv.pyw",
+    "version.py",
+    "View/*", "*/View/*",
+    "Controller/*", "*/Controller/*",
+    "Model/*", "*/Model/*",
+    "dbs/*", "*/dbs/*",
+    "decryption/*", "*/decryption/*",
+    "libs/*", "*/libs/*",
+    # not product code
+    "tests/*", "*/tests/*",
+    "build/*", "*/build/*",
+    "dist/*", "*/dist/*",
+    "wmv-venv/*", "*/wmv-venv/*",
+    "*/site-packages/*",
+    # Standalone operator scripts: run by hand against real archives, not
+    # imported by the app and not part of the gated surface. DECLARED here on
+    # purpose. Until this entry existed, scripts/ escaped the gate only
+    # ACCIDENTALLY -- coverage's source walk skips a directory with no
+    # __init__.py, so `source = ["."]` silently dropped it rather than
+    # reporting it at 0%. That made the "fails SAFE" claim below false for
+    # exactly this shape: adding scripts/__init__.py would have dragged a
+    # ~660-statement, 0%-covered file into a fail_under=100 gate and turned CI
+    # red repo-wide with no code change. The exclusion is now intentional and
+    # survives an __init__.py appearing.
+    "scripts/*", "*/scripts/*",
+]
+
+[tool.coverage.report]
+# 100% LINE **and** BRANCH on the gated surface. `fail_under` compares against
+# the combined line+branch figure that `branch = true` produces, so this single
+# number enforces both.
+fail_under = 100
+show_missing = true
+skip_covered = false
+precision = 2
+# `exclude_lines` is left at the coverage default (`# pragma: no cover` only).
+# Nothing else is excluded on purpose -- no "if __name__ == '__main__'" escape,
+# no "raise NotImplementedError" escape. Those are real lines and the suite
+# covers them via runpy. CI additionally fails if a `# pragma: no cover` is
+# introduced anywhere in the gated surface (see .github/workflows/ci.yml).
+
+# ---------------------------------------------------------------------------
+# Ruff (lint gate)
+# ---------------------------------------------------------------------------
+# target-version is inferred from project.requires-python. line-length matches
+# [tool.black] above (both 88) so the two tools cannot disagree.
+[tool.ruff.lint.per-file-ignores]
+# wv.py must extend sys.path before it can import Utility.*: the CLI has to
+# work both from a frozen PyInstaller exe and under `python -I`, neither of
+# which puts the project root on sys.path. Those three imports therefore
+# physically cannot be moved above the bootstrap, so E402 is unfixable there.
+# Scoped to one file and one rule on purpose -- E402 anywhere else in the
+# gated surface still fails the gate.
+"wv.py" = ["E402"]

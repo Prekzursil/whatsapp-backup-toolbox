@@ -1,0 +1,378 @@
+name: CI
+
+# Gates for the coverage-GATED app surface only:
+#   Utility/reconciler.py  Utility/acquisition.py  Utility/decryptor.py
+#   Utility/Utils.py       Utility/observer.py     wv.py
+#
+# The legacy upstream Kivy GUI (main.py, View/, Controller/, Model/, dbs/,
+# decryption/, libs/) is deliberately NOT linted, NOT scanned and NOT
+# coverage-gated here. It is inherited code tracked separately. The scope of
+# every gate below is written out in the step itself rather than hidden in a
+# config `exclude` list, so what is and is not checked is readable at a glance.
+#
+# DESIGN RULE FOR THIS FILE: every gate must be able to FAIL.
+# There is no `continue-on-error: true` and no `|| true` anywhere in it. A gate
+# that cannot go red is not a gate, it is decoration -- and a green run that
+# masked a real finding is the exact failure this repo is being hardened
+# against. If a gate must become non-blocking, delete it or say so out loud in
+# the PR; do not neuter it quietly in YAML.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Chosen on purpose, not by default. pycryptodomex==3.19.1 (the version
+  # requirements.txt ships, and therefore the one the decrypt path must be
+  # tested against) publishes cp312 wheels but none for 3.13/3.14, so a newer
+  # interpreter would silently swap the crypto version or force a source build.
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  lint:
+    name: lint (ruff + black)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dev toolchain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # Scoped to the gated surface. The one waiver (E402 in wv.py, which must
+      # bootstrap sys.path before it can import Utility.*) lives in
+      # pyproject.toml [tool.ruff.lint.per-file-ignores] so that a local
+      # `ruff check Utility wv.py` and this step agree exactly. Every other
+      # E402 in the repo still fails.
+      - name: ruff
+        run: python -m ruff check Utility wv.py
+
+      # --diff so that when this goes red the log already contains the patch.
+      - name: black --check
+        run: python -m black --check --diff Utility wv.py
+
+      # Informational only: prints the lint debt carried by the inherited Kivy
+      # GUI so it stays visible instead of being silently excluded. This step
+      # intentionally does not gate the GUI -- but note it is a plain `ruff
+      # check` on a path that is NOT part of any gate, so it cannot mask a
+      # finding in the gated surface above.
+      - name: ruff on the legacy GUI (report only, not a gate)
+        run: python -m ruff check --statistics --exit-zero main.py View Controller Model dbs decryption libs
+
+  # ---------------------------------------------------------------------------
+  security:
+    name: security (bandit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dev toolchain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # Medium severity and above, with NO `--skip` list and NO baseline file.
+      #
+      # HISTORY, because this looks like a waiver and must not be mistaken for
+      # one. This job used to report 7 x B608 in Utility/reconciler.py, and
+      # they were REAL: _columns() returns identifiers straight out of
+      # `PRAGMA table_info(...)` on an UNTRUSTED source msgstore.db, and they
+      # were interpolated UNQUOTED into `INSERT INTO <table> (%s)`.
+      #
+      # The vulnerability was FIXED, not waived: every interpolated identifier
+      # now goes through Reconciler._q / _q_list, which double-quotes it and
+      # doubles any internal quote, so a hostile column name is only ever a
+      # name. B608 is a purely syntactic check -- it fires on the shape
+      # `"... SQL ..." % x` and cannot see the quoting -- so the 7 sites now
+      # carry a per-site `# nosec B608` naming the mitigation.
+      #
+      # Why that is safe rather than a silent pass:
+      #   * there is no global `--skip B608`, so a NEW unquoted interpolation
+      #     anywhere in the gated surface still turns this job red;
+      #   * the mitigation is backed by tests, not by the comment --
+      #     tests/test_reconciler.py::TestHostileSqlIdentifiers merges a
+      #     source whose column is literally `x"); DROP TABLE message; --`
+      #     and asserts the table survives and the value lands as data.
+      #     Measured: reverting _q to `return identifier` turns 5 of those
+      #     tests red.
+      # If you ever need to accept a B608 that is NOT mitigated, say so in the
+      # PR body and record it with `bandit ... -b bandit-baseline.json`.
+      - name: bandit
+        run: python -m bandit -r Utility wv.py --severity-level medium
+
+  # ---------------------------------------------------------------------------
+  no-coverage-escape-hatches:
+    name: no coverage escape hatches
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Coverage proves a line RAN, never that the result is CORRECT -- so the
+      # one thing the number must at least be is HONEST. This job exists
+      # because the previous pass on this repo reported "100% coverage, 102
+      # tests green" when the measured figure was 87%.
+      - name: Reject coverage and test escape hatches
+        shell: bash
+        run: |
+          status=0
+
+          echo "--- '# pragma: no cover' in the coverage-gated surface ---"
+          if grep -rnE '#[[:space:]]*pragma:[[:space:]]*no[[:space:]]+cover' Utility wv.py; then
+            echo "::error::'# pragma: no cover' is not allowed in the coverage-gated surface. It excludes a line from the denominator instead of testing it, which inflates the gate. wv.py and Utility/Utils.py both reach 100% on their 'if __name__ == \"__main__\"' guard through a runpy test, so that line is demonstrably coverable here. If a line is genuinely unreachable, state it and the reason in the PR body rather than hiding it."
+            status=1
+          else
+            echo "none"
+          fi
+
+          # NOTE on the pattern: an earlier version anchored with
+          # '@pytest\.mark\.(skip|xfail)\b', and \b does NOT match between the
+          # 'p' of "skip" and the 'i' of "skipif" -- so @pytest.mark.skipif
+          # escaped the check entirely, as did pytest.importorskip and
+          # @unittest.skip. All four dodge techniques are enumerated below.
+          echo "--- skip / skipif / xfail / importorskip / --no-cov in tests/ ---"
+          if grep -rnE '@?pytest\.mark\.(skip|skipif|xfail)|pytest\.(skip|xfail|importorskip)\(|@unittest\.(skip|skipIf|skipUnless|expectedFailure)|--no-cov' tests; then
+            echo "::error::A skip, skipif, xfail, importorskip or --no-cov was found in tests/. A dodged test is NOT-CHECKED, never green. Fix the test or the code."
+            status=1
+          else
+            echo "none"
+          fi
+
+          echo "--- '# nosec' outside the reviewed set ---"
+          # bandit nosec is legitimate for a REVIEWED false positive, but each
+          # one must name its mitigation so it stays auditable. Bare '# nosec'
+          # with no rule id and no reason is the silent-pass shape.
+          if grep -rnE '#[[:space:]]*nosec([[:space:]]*$|[[:space:]]+[^B])' Utility wv.py; then
+            echo "::error::A bare '# nosec' (no rule id / no reason) was found in the gated surface. Write '# nosec B### - <why this is not exploitable>' so the waiver can be reviewed."
+            status=1
+          fi
+          if grep -rnE '#[[:space:]]*nosec[[:space:]]+B[0-9]+[[:space:]]*$' Utility wv.py; then
+            echo "::error::A '# nosec B###' with no justification text was found. Append '- <why this is not exploitable>'."
+            status=1
+          fi
+          echo "checked"
+
+          echo "--- competing coverage configs ---"
+          for f in .coveragerc setup.cfg tox.ini; do
+            if [ -f "$f" ] && grep -qE '^\[(coverage:|run\]|report\])' "$f"; then
+              echo "::error::$f carries a coverage config section. pyproject.toml [tool.coverage] is the single configuration point; two configs mean a silent precedence fight."
+              status=1
+            fi
+          done
+          echo "checked"
+
+          exit $status
+
+  # ---------------------------------------------------------------------------
+  coverage-gate:
+    name: coverage gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both are gating. The app is Windows-targeted (it ships a PyInstaller
+        # exe) but the gated modules are pure-Python + sqlite3 and the tests
+        # inject `platform` rather than branching on sys.platform, so they are
+        # expected to be portable. If the ubuntu leg ever disagrees with the
+        # windows leg that is a real portability bug, not a reason to drop a
+        # leg from the matrix.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install test toolchain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # 100 is declared in three places on purpose (.coverage-thresholds.json
+      # as the SSOT, pyproject [tool.coverage.report] as the mechanical gate,
+      # and the enforcement command string). This step asserts they still
+      # agree, so lowering one of them cannot quietly weaken the gate.
+      - name: Assert the coverage gate matches .coverage-thresholds.json
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys, tomllib
+
+          ssot = json.loads(pathlib.Path(".coverage-thresholds.json").read_text(encoding="utf-8"))
+          pp = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+
+          want_lines = ssot["thresholds"]["lines"]
+          want_branches = ssot["thresholds"]["branches"]
+          run = pp["tool"]["coverage"]["run"]
+          report = pp["tool"]["coverage"]["report"]
+          command = ssot["enforcement"]["command"]
+
+          errors = []
+          if report.get("fail_under") != want_lines:
+              errors.append(
+                  "pyproject [tool.coverage.report] fail_under=%r but "
+                  ".coverage-thresholds.json thresholds.lines=%r"
+                  % (report.get("fail_under"), want_lines)
+              )
+          if want_branches == 100 and run.get("branch") is not True:
+              errors.append(
+                  "thresholds.branches is 100 but pyproject "
+                  "[tool.coverage.run] branch is %r -- branch coverage is not "
+                  "being measured, so the branch threshold is unenforced"
+                  % (run.get("branch"),)
+              )
+          if "--cov-fail-under=%d" % want_lines not in command:
+              errors.append(
+                  "enforcement.command does not carry --cov-fail-under=%d: %r"
+                  % (want_lines, command)
+              )
+          if not ssot["enforcement"].get("blocking"):
+              errors.append("enforcement.blocking is not true")
+
+          for e in errors:
+              print("::error::" + e)
+          print("coverage gate declarations agree" if not errors else "MISMATCH")
+          sys.exit(1 if errors else 0)
+          PY
+
+      # Verbatim `enforcement.command` from .coverage-thresholds.json.
+      # Bare --cov takes its scope from pyproject [tool.coverage.run], so the
+      # gated surface is defined in exactly one place.
+      - name: pytest + coverage gate (100% line and branch)
+        shell: bash
+        run: python -I -X utf8 -m pytest tests/ --cov --cov-branch --cov-report=term-missing --cov-fail-under=100
+
+      # Reuses the coverage data the gate just produced; does not re-run tests.
+      # `coverage xml` honours [tool.coverage.report] fail_under too, so this
+      # is deliberately NOT given `--fail-under=0`: it is a second, independent
+      # enforcement point that would still go red if someone deleted the gate
+      # step above. Measured: exits non-zero at 15.50% vs fail_under=100.
+      - name: Emit coverage.xml
+        if: always()
+        shell: bash
+        run: python -m coverage xml -o coverage.xml
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage.xml
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: this repo is a PUBLIC fork and a secret that was
+          # committed and then removed is still a leak.
+          fetch-depth: 0
+
+      # Tolerant of .gitleaks.toml not existing yet (it is being added
+      # separately): gitleaks falls back to its built-in rules, so the scan
+      # still runs and still blocks. Tolerance is about the CONFIG being
+      # absent, never about findings being ignored.
+      - name: Check for a repo gitleaks config
+        id: cfg
+        shell: bash
+        run: |
+          if [ -f .gitleaks.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "Using repo .gitleaks.toml"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::.gitleaks.toml not present yet; scanning with gitleaks' built-in default rules."
+          fi
+
+      # gitleaks-action is free for personal accounts and public repos; only
+      # GitHub *organizations* need GITLEAKS_LICENSE. If that ever changes,
+      # replace this step with the pinned binary:
+      #   curl -sSfL -o gl.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
+      #   tar -xzf gl.tar.gz gitleaks && ./gitleaks detect --source . --redact --no-banner
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # --redact so a finding never echoes the secret itself into a public
+          # Actions log, which would turn the detection into a second leak.
+          GITLEAKS_CONFIG: ${{ steps.cfg.outputs.present == 'true' && '.gitleaks.toml' || '' }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+
+  # ---------------------------------------------------------------------------
+  build-exe:
+    name: build Windows exe (tags only)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, security, no-coverage-escape-hatches, coverage-gate]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      # .gitignore currently ignores '*.spec', so WhatsAppArchiveViewer.spec is
+      # NOT tracked. Fail here with a usable message rather than letting
+      # PyInstaller die on a missing file.
+      - name: Assert the PyInstaller spec is committed
+        shell: bash
+        run: |
+          if [ ! -f WhatsAppArchiveViewer.spec ]; then
+            echo "::error::WhatsAppArchiveViewer.spec is not in the repository, so this release cannot be reproduced. .gitignore ignores '*.spec'; add an exception (a '!WhatsAppArchiveViewer.spec' line) and commit the spec."
+            exit 1
+          fi
+          echo "spec present"
+
+      # The exe bundles the full Kivy GUI (the spec's entry point is main.py),
+      # so unlike every gate above this job DOES need requirements.txt.
+      # kivy[base] is added explicitly because on Windows the SDL2/glew/angle
+      # binaries come from that extra, and requirements.txt only asks for
+      # bare `Kivy>=2.3.0`.
+      - name: Install runtime + build deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "kivy[base]>=2.3.0" pyinstaller
+
+      - name: PyInstaller build
+        run: python -m PyInstaller WhatsAppArchiveViewer.spec --noconfirm --clean
+
+      - name: Smoke-check the build produced an exe
+        shell: bash
+        run: |
+          test -f "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
+          ls -l "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WhatsAppArchiveViewer-${{ github.ref_name }}
+          path: dist/WhatsAppArchiveViewer/
+          if-no-files-found: error

@@ -22,24 +22,41 @@
             size_hint: None, None
             on_press: root.open_github_page()
         MDFloatLayout:
-            MDBoxLayout:
-                orientation: "vertical"
-                adaptive_height: True
-                size_hint_x: None
+            # The card scrolls. Its content grew (a fourth path field, plus a
+            # full-width Key row) past the window height -- and the window is
+            # Kivy's default 800x600 because the Config.set() calls in main.py
+            # run after kivy.core.window has already built the window. Without
+            # a ScrollView the card overflowed in BOTH directions, printing
+            # over the Github button above and the About link below.
+            ScrollView:
+                id: login_scroll
+                size_hint: None, None
                 width: root.width - dp(72)
-                radius: 12
-                padding: "12dp"
-                md_bg_color: 1, 1, 1, .5
-                pos_hint: {"center_x": .5, "center_y": .5}
+                # Leave the bottom strip free: the LOGIN pill and the About
+                # link are siblings of this whole column, floated at
+                # center_y .1 / .025 of the screen, so a card that reaches the
+                # bottom prints underneath them.
+                height: min(max(self.parent.height - dp(64), dp(120)), login_card.height)
+                pos_hint: {"center_x": .5, "center_y": .62}
+                do_scroll_x: False
+                bar_width: 6
+                scroll_type: ['content', 'bars']
                 MDBoxLayout:
+                    id: login_card
                     orientation: "vertical"
                     adaptive_height: True
-                    padding: "25dp"
-                    spacing: "20dp"
+                    size_hint_x: 1
+                    radius: 12
+                    md_bg_color: 1, 1, 1, .5
+                    # Tightened from 25dp/20dp: the card now carries a fourth
+                    # path field plus a key row.
+                    padding: "16dp"
+                    spacing: "10dp"
                     TextFieldFileManager:
                         id: msgstore_file_path
-                        hint_text: "msgstore.db file path"
+                        hint_text: "Archive: msgstore.db / Reconciled-store.db / .crypt12 / .crypt14 / .crypt15"
                         pos_hint: {"center_x": .5, "center_y": .5}
+                        helper_text: "An encrypted backup asks for its key below; a reconciled store opens directly"
                     TextFieldFileManager:
                         id: wa_file_path
                         hint_text: "wa.db file path (Optional)"
@@ -50,6 +67,11 @@
                         hint_text: "`Whatsapp` Directory (Optional)"
                         pos_hint: {"center_x": .5, "center_y": .5}
                         helper_text: "In case you want to view the media in the chat (audios, videos, images ...), leave it blank otherwise"
+                    TextFieldFileManager:
+                        id: phone_file_path
+                        hint_text: "Phone msgstore.db (Optional)"
+                        pos_hint: {"center_x": .5, "center_y": .5}
+                        helper_text: "A plaintext store from a phone, to compare against the archive in the Gap report"
                     MDTextField:
                         id: db_version
                         pos_hint: {'center_x': .5, 'center_y': .5}
@@ -59,8 +81,8 @@
                         on_focus: if self.focus: root.menu.open()
                         helper_text: 'Check the github page for more details'
                     MDBoxLayout:
-                        id: key_file_container
                         orientation: 'horizontal'
+                        adaptive_height: True
                         MDCheckbox:
                             id: enc_checkbox
                             size_hint: None, None
@@ -73,6 +95,13 @@
                             font_style: "Body2"
                             valign: "center"
                             theme_text_color: 'Secondary'
+                    # The Key field gets its own full-width row: sharing the
+                    # checkbox row squeezed it into half the card and let it
+                    # overlap the About link underneath.
+                    MDBoxLayout:
+                        id: key_file_container
+                        orientation: 'vertical'
+                        adaptive_height: True
                     MDRoundFlatButton:
                         text: "Advanced settings"
                         on_release: root.open_settings()

@@ -1,0 +1,65 @@
+# Dev / CI toolchain for the coverage-gated app surface.
+#
+# Gated surface (see .coverage-thresholds.json, which is the SSOT):
+#   Utility/reconciler.py  Utility/acquisition.py  Utility/decryptor.py
+#   Utility/Utils.py       Utility/observer.py     wv.py
+#
+# This file deliberately does NOT "-r requirements.txt".
+# The legacy Kivy GUI stack (Kivy / kivymd==1.2.0 / pygame / Pillow) is out of
+# the coverage gate and is not imported by any gated module or gated test, so
+# pulling it in would only buy CI an SDL2 toolchain and a multi-minute install.
+# Run the GUI from requirements.txt; run the gate from this file.
+
+# --- runtime dependency actually required by the gated surface --------------
+# Utility/decryptor.py imports Cryptodome.Cipher.AES (crypt14/15 AES-256-GCM).
+# Version is kept identical to the pin in requirements.txt on purpose: this is
+# a decryption tool, so the gate must exercise the crypto version that ships.
+#
+# Utility/Utils.py also imports `emoji` at module scope, but the gated test
+# suite installs a minimal stand-in when the real package is absent
+# (tests/test_utility_legacy.py), so `emoji` is intentionally NOT listed here.
+pycryptodomex==3.19.1
+
+# tests/test_archive_session.py exercises the REAL vendored crypt12/14
+# decrypter (decryption/dbs/WhatsAppCrypt14Crypt15Decrypter/decrypt14_15.py),
+# which imports `javaobj` and `google.protobuf` at module scope. Both were
+# MISSING from this file, and the omission was invisible on a developer box
+# because the system interpreter happens to have them installed from
+# requirements.txt. Measured in a clean CPython 3.12 venv built from this file
+# alone: the suite failed with
+#   ModuleNotFoundError: No module named 'javaobj'
+# (and google.protobuf immediately after it), so the coverage-gate job would
+# have gone red on BOTH matrix legs on the very first push -- at 100.00%
+# coverage, with 864 of 865 tests passing. Pinned identically to
+# requirements.txt, for the same reason as pycryptodomex above.
+javaobj-py3==0.4.3
+protobuf==5.29.6
+
+# Utility/Utils.py imports `emoji` at module scope. tests/test_utility_legacy.py
+# can run without it -- it registers a minimal stand-in when the real package
+# is absent, and the suite is green either way (measured both ways on 3.12) --
+# but then `fix_emojis` is exercised against an ~18-line fake instead of the
+# real library, which is a weaker test than it looks. Pinned tightly to the
+# version the stand-in's contract was derived from and verified against, so
+# CI exercises the real implementation. The stand-in stays as the fallback for
+# a local interpreter that lacks it.
+emoji~=2.16.0
+
+# --- test runner + coverage -------------------------------------------------
+pytest>=8
+pytest-cov>=5
+
+# --- formatter / linters / security scanner ---------------------------------
+# The formatter and the linter are version-bounded on purpose. An unbounded
+# formatter is the classic CI time-bomb: a new stable style lands upstream and
+# every gate goes red with no code change. Black guarantees a stable style
+# within a calendar year, and ruff can add default rules in a minor bump.
+black~=26.10
+ruff>=0.15,<0.16
+bandit>=1.8
+
+# flake8 is installed for ad-hoc local use but is NOT a blocking CI gate:
+# ruff already covers the same pycodestyle/pyflakes rules, and this estate's
+# assurance floor mandates one scanner per concern rather than two overlapping
+# blocking linters.
+flake8>=7

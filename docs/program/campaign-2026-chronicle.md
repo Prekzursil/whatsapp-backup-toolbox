@@ -4,7 +4,7 @@ The complete record of the long attempt: from the first phone tap to the working
 
 ## 1. The estate (what everything sits on)
 
-- `D:\BackupFusi\` — 171,709 files / 96.4 GB; all FUSI data consolidated Oct 21 (contacts, both phones, AI-chat corpus)
+- The consolidated archive tree — 171,709 files / 96.4 GB; all data consolidated Oct 21 (contacts, both phones, AI-chat corpus). Its location is local and deliberately not recorded here.
 - `whatsapp-reunion\` — the reunion project: Android1+Android2 corpus, iPhone ChatStorage, Mate transfers, all tools
 - **The archive-of-record**: `99-final-bundle\` — v4-complete (615,676 msgs, merge-proven zero-missing) + v5-native-base + all candidates, hashed in MANIFEST-SHA256.txt
 - Runbook: `out\whatsapp-restore-research.md` (37KB cited research); memory: zcode project memory + vault checkpoint
@@ -25,7 +25,7 @@ The complete record of the long attempt: from the first phone tap to the working
 | # | Date | What | Result |
 |---|---|---|---|
 | 1 | Oct 21 AM | User manual first-run | No restore prompt — all storage perms were false; fixed + pm clear |
-| 2 | Oct 21 PM | Autonomous drive; EULA→number | **Prefill trap**: my field-clear silently failed; the Google-autofilled 726260241 got submitted — turned out to be the CORRECT number (user-confirmed) |
+| 2 | Oct 21 PM | Autonomous drive; EULA→number | **Prefill trap**: my field-clear silently failed; the Google-autofilled 7xx xxx xxx (redacted) got submitted — turned out to be the CORRECT number (user-confirmed) |
 | 3 | Oct 21 PM | OTP verified by user → key screen | Owner typed the hex key manually → garbled across 16 boxes → "cheie incorectă" ×2 |
 | 4 | Oct 21 | Scripted key entry (tap box0 → input text → dump-verify all 16 → ÎNAINTE) | **KEY ACCEPTED** → "Se restabilesc mesajele…" → ran 13.5h overnight = LOOP (6.4 MB written in 10h; ~190 CPU-min) |
 | 5 | Nov 4 | A/B: staged the MATE's ORIGINAL backup | **Restored perfectly** (38% → done, 243 MB/90s) — proved our re-encryption format, not the key, was the difference |

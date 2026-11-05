@@ -4,7 +4,7 @@
 
 ### A. The viewer — `Prekzursil/whatsapp-msgstore-viewer` (GitHub, public fork)
 - Fork of absadiki/whatsapp-msgstore-viewer (Kivy desktop app: decrypt + browse msgstore.db)
-- Local clone: `BackupFusi\whatsapp-reunion\tools\oss\whatsapp-msgstore-viewer\` (w/ `wmv-venv`)
+- Local clone lives under the campaign tree's `tools/oss/` directory (w/ `wmv-venv`); the absolute path is local and not recorded here.
 - Fork state: 1 commit ahead ("fix: installation") — PUSHED; NO PR to upstream yet
 - Local uncommitted: `main.py` pythonw/no-console fix + `run_wmv.pyw` launcher — NOT pushed
 - **Built exes exist**: `build\WhatsAppArchiveViewer\WhatsAppArchiveViewer.exe`, `build\WavDiag\WavDiag.exe` (= "the app we have")
@@ -16,7 +16,7 @@
 - Decryption stack: Whatsapp_Chat_Exporter (mbs2026 venv) + wa-crypt-tools knowledge
 - **Proven capability**: full cross-platform merge with 0-missing set-proof, key-recipe encryption (L1+trailer), write-telemetry verification harness
 
-### C. Session history (from D:\agent-sessions-vault + event ledgers)
+### C. Session history (from the local session vault + event ledgers)
 - `whatsapp-msgstore-viewer-43df9e87` ledger (Oct 18) — viewer work session
 - `whatsapp-mcp-ts-fadaed3b` ledger (Jul 21) — an MCP-for-WhatsApp TS project ("push it and PR it"); **no whatsapp repo materialized** (possibly became fb-messenger-mcp, updated Nov 3)
 - The broader AI-session corpus (41,877 sessions, tss manifest) — referenced session sess_af5ac296 was the original reunion-commission session

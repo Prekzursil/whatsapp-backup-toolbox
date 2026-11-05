@@ -7,7 +7,20 @@
         hint_text: root.hint_text
         text: root.text
         helper_text: root.helper_text
+        # Secret fields (the E2E key) are masked unless the user asks to see
+        # what they typed; everything else renders normally.
+        password: root.password and not root.reveal
         on_text: root.on_text(self, self.text)
+
+    MDIconButton:
+        id: reveal_button
+        icon: "eye-outline" if root.reveal else "eye-off-outline"
+        opacity: 1 if root.password else 0
+        disabled: not root.password
+        pos_hint: {"center_y": .5}
+        pos: text_field.width - self.width * 2 + dp(8), 0
+        theme_text_color: "Hint"
+        on_release: root.toggle_reveal()
 
     MDIconButton:
         icon: "folder-open-outline"

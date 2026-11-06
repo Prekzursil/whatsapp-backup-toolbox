@@ -88,13 +88,24 @@ advertised as doing so.
 Re-encrypting a plaintext store into a crypt15 file that build 2.26.42 will
 *accept the key for* requires two non-obvious things beyond correct AES-256-GCM:
 
-1. **zlib compression level 1.** The compressed stream must begin with the bytes
-   `78 01`. Levels 6 and 9 (`78 9C`, `78 DA`) cause the app to **reject the key**
-   outright, which is misleading: it looks like a wrong-key problem and is not.
-2. **The original file's 16-byte trailer**, preserved verbatim after the GCM tag.
-   Those 16 bytes are not covered by the GCM authentication tag, so nothing in
-   the cryptography forces them — but the app checks them. A zero trailer is
-   accepted by older builds and rejected by 2.26.42.
+> **CORRECTED 2026-11-06 — read this before using the recipe below.** Direct
+> measurement of genuine app-written backups refuted both halves of the recipe as
+> originally written. See §3a. The short version: the final 16 bytes are
+> `md5(everything before them)` and must be **computed**, never copied; and the
+> zlib level is **not** an invariant.
+
+1. ~~**zlib compression level 1** — the stream must begin `78 01`; levels 6/9
+   (`78 9C`, `78 DA`) cause the app to reject the key.~~ **REFUTED.** Genuine
+   app-written WhatsApp backups were measured carrying **`78 da` (FLEVEL 3)** —
+   a 4.5 MB backup used `78 da` while a 288 MB backup from build 2.26.42.74 used
+   `78 01`. WhatsApp's own files disagree on compression level, so level cannot be
+   what the app validates. The key rejections attributed to zlib level were almost
+   certainly caused by the trailer being wrong (item 2).
+2. ~~**The original file's 16-byte trailer**, preserved verbatim.~~ **WRONG
+   PROCEDURE.** Those 16 bytes are a checksum of the file's own contents
+   (§3a), so a donor file's trailer is valid *only* if the payload is byte-identical
+   to that donor's. Copying it onto a modified payload produces an invalid file.
+   It must be **computed**.
 
 Additionally the header protobuf is copied byte-identical from the source file,
 with only the 16-byte IV slot at `[8:24]` replaced.
@@ -115,6 +126,74 @@ Decryptor().encrypt_crypt15(
 **What it does not buy you:** an import that completes. Facts 2 and 3 were
 observed *with* the recipe applied correctly. The recipe is the solution to a
 different problem than the one you probably care about.
+
+---
+
+## 3a. The container checksum (measured 2026-11-06)
+
+**The final 16 bytes of a WhatsApp backup are `md5()` of every preceding byte.**
+
+That is a keyless property — no backup key is needed to check or compute it:
+
+```bash
+# These two values are equal for every file WhatsApp wrote.
+head -c $(( $(stat -c %s FILE) - 16 )) FILE | md5sum      # computed
+tail -c 16 FILE | xxd -p                                   # stored
+```
+
+Measured across the local corpus:
+
+| Files | Checksum matches |
+|---|---|
+| 7 app-written backups (both crypt14 **and** crypt15, three writer builds) | **7 / 7 match** |
+| 9 backups produced by the merge tooling | **0 / 9 match** |
+
+It holds on a crypt14 file with a 196-byte header and even on a file the current
+key cannot decrypt — confirming the field is outside the encryption entirely.
+
+**Proven by construction, not just by correlation.** Taking a genuine backup,
+decrypting it to its compressed stream, then re-encrypting *that same stream*
+under the file's own IV and header reproduces the ciphertext, the GCM tag **and
+the final 16 bytes** — `sha256(rebuilt) == sha256(original)`. Verified on two
+independent controls: a 4.5 MB backup and the 288 MB backup written by build
+**2.26.42.74** itself.
+
+Three things follow:
+
+1. **The container writer was always correct.** Header layout, IV placement,
+   AES-256-GCM and the tag all reproduce bit-for-bit. The checksum was the only
+   container-level defect.
+2. **No AAD is used.** The GCM tag reproduces identically without any associated
+   data, so the header is *not* covered by the authentication tag. This is exactly
+   why a wrong checksum is compatible with the key being accepted — the two are
+   checked by different things, in different places.
+3. **Compression need not match.** WhatsApp's deflate implementation is not stock
+   zlib (its stream beats stock level 9), so byte-identical compression is not
+   reproducible — and does not need to be. Any valid deflate stream inflates to
+   identical bytes.
+
+### Why nine attempts never caught it
+
+The merge tooling appended **16 zero bytes** instead of a checksum. The only
+verification in place was a decrypt round-trip, and that decryptor treats the tail
+as a 32-byte footer, slicing the GCM tag from `[-32:-16]` — it **never reads the
+final 16 bytes at all**. The check was structurally blind to the single field that
+was wrong, which is why the defect survived nine attempts and a passing round-trip
+test.
+
+The lesson generalises: a round-trip through your own reader cannot detect a field
+your own reader ignores. Validate against the *foreign* producer's output, not
+against yourself.
+
+### Known defect in this repository
+
+`Decryptor.encrypt_crypt15()` still defaults `trailer` to 16 zero bytes and its
+docstring still describes copying a donor's trailer. Both are now known-wrong per
+the above. The correct behaviour is to compute `md5(header + ciphertext + tag)`
+and append that. This is **not yet fixed in code** — the fix needs accompanying
+tests to hold the 100% line+branch gate, and a deliberately-broken-checksum
+negative control. Until it lands, treat `encrypt_crypt15()` output as producing an
+**invalid container** unless you compute and append the checksum yourself.
 
 ---
 
@@ -217,10 +296,21 @@ of these has been tried. Each may simply not work.**
   side-loading an old build has its own risks.
 - **Device-to-device transfer** instead of backup restore, which uses a different
   ingestion path. Unverified.
-- **Whatever 2.26.42 checks that distinguishes an app-made file.** Fact 2 shows it
-  is not the key, not the compression, not the trailer, and not the schema. It
-  might be a signature, a counter, a server-side attestation, or something in the
-  file not yet examined. Nobody involved has identified it.
+- **A correctly computed container checksum.** This is now the leading lead and it
+  has **never been tested on a device**. Every one of the nine attempts staged a
+  file whose final 16 bytes were wrong — zeros, or a donor's checksum against a
+  changed payload (§3a). So the earlier claim that "it is not the trailer" was
+  never actually established: the trailer was never once correct. A rebuild with a
+  computed checksum is the obvious next experiment. Calibrated honestly:
+  **necessary for a well-formed file ~85–92%; sufficient to make the import
+  complete ~40–60%.** The one published precedent suggests a correct checksum
+  *relocates* the stall (0% → 24%) rather than ending it.
+- **Whatever else 2.26.42 checks that distinguishes an app-made file.** It is not
+  the key, not the compression level, and not the schema. It might be a signature,
+  a counter, a server-side attestation, or row-level content. Note the ~190
+  CPU-minutes burned while writing ~6 MB is **still unexplained by every
+  hypothesis**, including the checksum one — which is the strongest single reason
+  not to treat any fix as a guaranteed cure.
 - **Future builds** may behave differently in either direction, including removing
   a path that currently works.
 

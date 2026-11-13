@@ -1695,7 +1695,12 @@ class TestRepairReportingBranches:
 
         A column is filled only when the store itself proves a single
         constant for it. One that VARIES has no sentinel to copy, and
-        inventing one would fabricate the owner's data.
+        inventing one would fabricate the owner's data. Here ``width`` and
+        ``is_offloaded`` are NULL together on row 13 -- one cohort group --
+        and a group is filled completely or not at all: filling only the
+        provable ``is_offloaded`` would dissolve the group and silence the
+        next preflight while ``width`` is still missing (adversarial review,
+        13.11.2026).
         """
         store = make_msgstore(tmp_path / "media.db")
         conn = sqlite3.connect(str(store))
@@ -1729,13 +1734,17 @@ class TestRepairReportingBranches:
         assert rc == 0
         assert "media columns NOT backfilled (no proven value): " in out
         assert "width" in out.split("no proven value): ")[1]
-        # is_offloaded IS constant (0), so that one was filled
-        assert "media cells backfilled: 1" in out
+        # is_offloaded IS constant (0), but it shares its group with width,
+        # which is not -- so the group is left whole and stays reported.
+        assert "media cells backfilled: 0" in out
         with contextlib.closing(sqlite3.connect(str(store))) as probe:
             filled = probe.execute(
                 "SELECT width, is_offloaded FROM message_media "
                 "WHERE message_row_id = 13").fetchone()
-        assert filled == (None, 0)
+        assert filled == (None, None)
+        assert wv.main(["preflight", str(store)]) == 0
+        assert "message_media_null_in_populated_column (2)" in (
+            capsys.readouterr().out)
 
 
 class TestVerifySealWorstVerdictOrdering:

@@ -1277,6 +1277,18 @@ def test_preflight_media_null_check_is_not_checked_without_the_key_column(
         "not checked: target lacks message_media.message_row_id"
     )
     assert report.counts["message_media_null_in_populated_column"] == -1
+    # No repair is named for a check that could not run -- and the repair
+    # itself agrees it cannot run here, rather than running on a guess.
+    assert finding["message_media_null_in_populated_column"].repair == ""
+    rec = opened(tmp_path / "nokey.db")
+    try:
+        repaired = rec.repair(RepairOptions(backfill_media_sentinels=True))
+    finally:
+        rec.close()
+    assert repaired.applied == []
+    assert repaired.not_applicable == [
+        "backfill_media_sentinels (target lacks message_media.message_row_id)"
+    ]
 
 
 def test_preflight_media_null_check_is_silent_on_an_empty_media_table(clean_db):
@@ -1759,45 +1771,171 @@ def test_repair_backfill_receipt_server_timestamp_writes_the_native_minus_one(
     ) == [(1, -1), (2, 0), (3, 5)]
 
 
-def test_repair_backfill_media_sentinels_fills_only_what_the_store_proves(
+def _two_cohort_fixture(tmp_path):
+    """Two independent NULL cohorts, one provable and one not.
+
+    * ``chat_row_id`` AND ``mime_type`` are NULL on row 4 alone, and constant
+      where present (100, ``image/jpeg``): a group every column of which is
+      proven.
+    * ``is_offloaded`` AND ``width`` are NULL on row 3 alone; ``is_offloaded``
+      is constant (0) but ``width`` varies (10/20/30): a group with one
+      unprovable column.
+    * ``file_path`` and ``height`` are never NULL: nothing to do.
+    """
+    rows = [jid_row(1, ALICE), chat_row(100, 1, "Alice")]
+    rows += [
+        msg_row(mid, 100, "KEY-C%d" % mid, sender_jid=1, message_type=1)
+        for mid in range(1, 5)
+    ]
+    for mid, chat, mime, width, offloaded in (
+        (1, 100, "image/jpeg", 10, 0),
+        (2, 100, "image/jpeg", 20, 0),
+        (3, 100, "image/jpeg", None, None),
+        (4, None, None, 30, 0),
+    ):
+        rows.append(
+            (
+                "INSERT INTO message_media (message_row_id, chat_row_id, "
+                "file_path, mime_type, width, height, is_offloaded) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (mid, chat, "/m/%d.jpg" % mid, mime, width, 10, offloaded),
+            )
+        )
+    return build(tmp_path / "twocohorts.db", REPAIR_SCHEMA, tuple(rows))
+
+
+def test_repair_backfill_media_sentinels_fills_a_cohort_completely_or_not_at_all(
     tmp_path,
 ):
-    """It fills a measured constant and REFUSES to invent a varying value.
+    """A provable group is filled; a group with one unprovable column is left whole.
 
-    This is where the brief's "backfill the 15 message_media columns" ask is
-    only half-satisfiable, and the measurement is why: of the 15 columns that
-    are non-NULL in 65,800/65,800 app-written media rows and NULL in all
-    5,664 of ours, NONE is constant natively -- they carry between 2 and
-    53,770 distinct values. There is no sentinel to copy, so a fill would be
-    fabricated and this repair reports instead.
+    Filling only the provable half of a group (the first version did) dissolves
+    the group: the remaining NULL column no longer shares its row-set with
+    anything, so the next preflight goes silent while the gap is still there
+    (adversarial review, 13.11.2026). All or nothing keeps the gap reported.
+    On the real v5 store the question is moot -- none of the 15 cohort columns
+    is constant (2 to 53,829 distinct values) -- so nothing is filled there.
+    """
+    path = _two_cohort_fixture(tmp_path)
+    rec = opened(path)
+    try:
+        report = rec.repair(RepairOptions(backfill_media_sentinels=True))
+        after = rec.preflight()
+    finally:
+        rec.close()
+
+    assert report.media_cells_backfilled == 2  # chat_row_id + mime_type, row 4
+    assert report.media_columns_unmappable == ["width"]
+    assert query(
+        path,
+        "SELECT message_row_id, chat_row_id, mime_type, width, is_offloaded "
+        "FROM message_media ORDER BY message_row_id",
+    ) == [
+        (1, 100, "image/jpeg", 10, 0),
+        (2, 100, "image/jpeg", 20, 0),
+        (3, 100, "image/jpeg", None, None),  # left whole: width is unprovable
+        (4, 100, "image/jpeg", 30, 0),  # the proven group, filled
+    ]
+    # ...and the group it could not fill is still reported, with no flag.
+    finding = {f.code: f for f in after.findings}[
+        "message_media_null_in_populated_column"
+    ]
+    assert finding.count == 2
+    assert finding.repair == ""
+    assert "(is_offloaded, width)" in finding.detail
+
+
+def test_preflight_media_finding_names_each_cohort_group_separately(tmp_path):
+    """Two independent cohorts are two groups, not one row-set of four columns."""
+    rec = opened(_two_cohort_fixture(tmp_path))
+    try:
+        report = rec.preflight()
+    finally:
+        rec.close()
+    finding = {f.code: f for f in report.findings}[
+        "message_media_null_in_populated_column"
+    ]
+    assert finding.count == 4
+    assert "4 message_media column(s) in 2 group(s)" in finding.detail
+    assert "(chat_row_id, mime_type); (is_offloaded, width)" in finding.detail
+    assert "1 of 2 group(s) can be filled" in finding.detail
+    assert finding.repair == "backfill_media_sentinels"
+
+
+def test_repair_all_never_fills_a_media_cell_the_preflight_did_not_report(
+    tmp_path,
+):
+    """The cohort is taken BEFORE any repair runs, not after the media drop.
+
+    Reproduces the adversarial review's case (13.11.2026). ``width`` is NULL on
+    rows {1, 4} and ``is_offloaded`` on {1}: no shared row-set, so the
+    preflight reports nothing. Row 4 is a TEXT message, so ``--all`` first
+    drops its media row; recomputed afterwards, both columns are NULL on {1}
+    together and the first version filled ``is_offloaded`` -- a write the
+    preflight never reported.
+    """
+    rows = [jid_row(1, ALICE), chat_row(100, 1, "Alice")]
+    rows += [
+        msg_row(mid, 100, "KEY-D%d" % mid, sender_jid=1, message_type=mtype)
+        for mid, mtype in ((1, 1), (2, 1), (3, 1), (4, 0))
+    ]
+    rows += [
+        media_row(1, 100, width=None, is_offloaded=None),
+        media_row(2, 100, width=10, is_offloaded=0),
+        media_row(3, 100, width=20, is_offloaded=0),
+        media_row(4, 100, width=None, is_offloaded=0),  # impossible: type 0
+    ]
+    path = build(tmp_path / "dropfirst.db", REPAIR_SCHEMA, tuple(rows))
+    rec = opened(path)
+    try:
+        before = rec.preflight()
+        report = rec.repair(RepairOptions.everything())
+    finally:
+        rec.close()
+
+    assert before.counts["message_media_null_in_populated_column"] == 0
+    assert report.media_dropped == 1
+    assert report.media_cells_backfilled == 0
+    assert query(
+        path,
+        "SELECT width, is_offloaded FROM message_media WHERE message_row_id = 1",
+    ) == [(None, None)]
+
+
+def test_a_proven_constant_must_match_exactly_in_type_and_case(tmp_path):
+    """``'Img'`` vs ``'IMG'`` and ``0`` vs ``0.0`` are two values, not one.
+
+    ``COUNT(DISTINCT ...)`` honours a column's collation and compares numbers
+    by value, so it called both pairs constant and the first version filled
+    them (adversarial review, 13.11.2026). The real ``message_media`` declares
+    no NOCASE column and types its columns, so this never fired on it -- but
+    "proven" has to mean the same value, byte for byte and type for type.
     """
     path = build(
-        tmp_path / "sentinels.db",
-        REPAIR_SCHEMA,
+        tmp_path / "exact.db",
+        REPAIR_SCHEMA
+        + "ALTER TABLE message_media ADD COLUMN label TEXT COLLATE NOCASE;\n"
+        + "ALTER TABLE message_media ADD COLUMN flag;\n",
         (
             jid_row(1, ALICE),
             chat_row(100, 1, "Alice"),
-            msg_row(1, 100, "KEY-C1", sender_jid=1, message_type=1),
-            msg_row(2, 100, "KEY-C2", sender_jid=1, message_type=1),
-            msg_row(3, 100, "KEY-C3", sender_jid=1, message_type=1),
-            # is_offloaded: constant 0 where non-NULL -> a proven sentinel.
-            # width: 10 then 20 -> varies, cannot be filled.
-            # height: NULL everywhere -> no evidence at all.
-            # mime_type: never NULL -> nothing to do.
+            msg_row(1, 100, "KEY-E1", sender_jid=1, message_type=1),
+            msg_row(2, 100, "KEY-E2", sender_jid=1, message_type=1),
+            msg_row(3, 100, "KEY-E3", sender_jid=1, message_type=1),
             (
-                "INSERT INTO message_media (message_row_id, chat_row_id, "
-                "mime_type, width, is_offloaded) VALUES (?,?,?,?,?)",
-                (1, 100, "image/jpeg", 10, 0),
+                "INSERT INTO message_media (message_row_id, label, flag) "
+                "VALUES (?,?,?)",
+                (1, "Img", 0),
             ),
             (
-                "INSERT INTO message_media (message_row_id, chat_row_id, "
-                "mime_type, width, is_offloaded) VALUES (?,?,?,?,?)",
-                (2, 100, "image/jpeg", 20, 0),
+                "INSERT INTO message_media (message_row_id, label, flag) "
+                "VALUES (?,?,?)",
+                (2, "IMG", 0.0),
             ),
             (
-                "INSERT INTO message_media (message_row_id, chat_row_id, "
-                "mime_type, width, is_offloaded) VALUES (?,?,?,?,?)",
-                (3, 100, "image/png", None, None),
+                "INSERT INTO message_media (message_row_id, label, flag) "
+                "VALUES (?,?,?)",
+                (3, None, None),
             ),
         ),
     )
@@ -1807,21 +1945,157 @@ def test_repair_backfill_media_sentinels_fills_only_what_the_store_proves(
     finally:
         rec.close()
 
-    assert report.media_cells_backfilled == 1  # the one NULL is_offloaded
-    assert sorted(report.media_columns_unmappable) == [
-        "file_path",  # entirely NULL: no evidence
-        "height",  # entirely NULL: no evidence
-        "width",  # varies 10 / 20: filling it would fabricate
-    ]
+    assert report.media_cells_backfilled == 0
+    assert report.media_columns_unmappable == ["flag", "label"]
     assert query(
-        path,
-        "SELECT message_row_id, width, height, is_offloaded "
-        "FROM message_media ORDER BY message_row_id",
-    ) == [
-        (1, 10, None, 0),
-        (2, 20, None, 0),
-        (3, None, None, 0),  # only the proven column moved
+        path, "SELECT label, flag FROM message_media WHERE message_row_id = 3"
+    ) == [(None, None)]
+
+
+def _native_null_fixture(tmp_path):
+    """Two app-written media rows and one merged row, shaped like the v5 store.
+
+    Rows 1-2 are app-written: ``is_offloaded`` is NULL on row 2 alone (its own
+    NULL row-set -- native shape) and ``0`` where present. Row 3 is merged:
+    ``width`` AND ``height`` are NULL on it alone -- the cohort -- and both
+    vary where present (10/30, 20/40), so neither has a proven value.
+    """
+    return build(
+        tmp_path / "nativenull.db",
+        REPAIR_SCHEMA,
+        (
+            jid_row(1, ALICE),
+            chat_row(100, 1, "Alice"),
+            msg_row(1, 100, "KEY-N1", sender_jid=1, message_type=1),
+            msg_row(2, 100, "KEY-N2", sender_jid=1, message_type=1),
+            msg_row(3, 100, "KEY-N3", sender_jid=1, message_type=1),
+            media_row(1, 100, width=10, height=20, is_offloaded=0),
+            media_row(2, 100, width=30, height=40, is_offloaded=None),
+            media_row(3, 100, width=None, height=None, is_offloaded=0),
+        ),
+    )
+
+
+def test_repair_backfill_media_sentinels_never_touches_a_column_outside_the_cohort(
+    tmp_path,
+):
+    """A NULL the app's own writer produces is not a gap to fill.
+
+    Regression for the real-data run of 2026-11-13. The first version filled
+    every NULL in any column whose non-NULL values were all equal. On the
+    campaign's v5 store that rewrote 287,657 cells in 65,831 WhatsApp-written
+    media rows: ``metadata_url`` is NULL in 65,831 of the phone's 65,866 media
+    rows and ``''`` in the other 35, so "every non-NULL value is ``''``"
+    proves nothing about the NULLs. Only the cohort the preflight reports is
+    a writer gap; every other cell must stay byte-identical.
+    """
+    path = _native_null_fixture(tmp_path)
+    before = query(path, "SELECT * FROM message_media ORDER BY message_row_id")
+    rec = opened(path)
+    try:
+        report = rec.repair(RepairOptions(backfill_media_sentinels=True))
+    finally:
+        rec.close()
+
+    assert report.media_cells_backfilled == 0
+    # the cohort varies: no proven value, so it is reported, not invented...
+    assert report.media_columns_unmappable == ["height", "width"]
+    # ...and is_offloaded -- constant where present, but outside the cohort --
+    # is neither filled nor reported: it holds no defect to repair.
+    assert query(path, "SELECT * FROM message_media ORDER BY message_row_id") == (
+        before
+    )
+
+
+def test_preflight_media_finding_advertises_a_repair_only_when_one_can_fill(
+    tmp_path,
+):
+    """No repair flag for a cohort without a proven value; the flag when it has one.
+
+    On the real v5 store all 15 cohort columns vary natively (2 to 53,829
+    distinct values), so ``--backfill-media-sentinels`` can fill none of them.
+    The first version printed it as the fix anyway -- and printed it again
+    after the repair had run: a recommendation that can never be satisfied.
+    """
+    rec = opened(_native_null_fixture(tmp_path))
+    try:
+        unprovable = rec.preflight()
+    finally:
+        rec.close()
+    finding = {f.code: f for f in unprovable.findings}[
+        "message_media_null_in_populated_column"
     ]
+    assert finding.count == 2
+    assert finding.repair == ""  # nothing can fill it without fabricating
+    assert "no group holds a single proven value in every column" in (
+        finding.detail
+    )
+
+    # The proven case still advertises the repair: height and is_offloaded are
+    # NULL together on row 2 and constant (20, 0) where present.
+    path = build(
+        tmp_path / "provable.db",
+        REPAIR_SCHEMA,
+        (
+            jid_row(1, ALICE),
+            chat_row(100, 1, "Alice"),
+            msg_row(1, 100, "KEY-P1", sender_jid=1, message_type=1),
+            msg_row(2, 100, "KEY-P2", sender_jid=1, message_type=1),
+            media_row(1, 100, width=10, height=20, is_offloaded=0),
+            media_row(2, 100, width=30, height=None, is_offloaded=None),
+        ),
+    )
+    rec = opened(path)
+    try:
+        provable = rec.preflight()
+    finally:
+        rec.close()
+    finding = {f.code: f for f in provable.findings}[
+        "message_media_null_in_populated_column"
+    ]
+    assert finding.repair == "backfill_media_sentinels"
+    assert "every group can be filled" in finding.detail
+
+
+def test_media_cohort_requires_identical_null_rows_not_a_matching_fingerprint(
+    tmp_path,
+):
+    """Columns whose NULL rows merely share ``(count, sum, min, max)`` are no cohort.
+
+    The fingerprint is only a bucketing step. Now that the repair writes
+    exactly the cohort, a collision would have it fill NULLs belonging to a
+    different row-set, so the cohort is verified row by row. NULL rows
+    {1,3,4,6} and {1,2,5,6} both fingerprint as (4, 14, 1, 6).
+    """
+    width_nulls, height_nulls = {1, 3, 4, 6}, {1, 2, 5, 6}
+    path = build(
+        tmp_path / "collide.db",
+        REPAIR_SCHEMA,
+        (jid_row(1, ALICE), chat_row(100, 1, "Alice"))
+        + tuple(
+            msg_row(mid, 100, "KEY-F%d" % mid, sender_jid=1, message_type=1)
+            for mid in range(1, 8)
+        )
+        + tuple(
+            media_row(
+                mid,
+                100,
+                width=None if mid in width_nulls else 10,
+                height=None if mid in height_nulls else 10,
+            )
+            for mid in range(1, 8)
+        ),
+    )
+    rec = opened(path)
+    try:
+        pre = rec.preflight()
+        report = rec.repair(RepairOptions(backfill_media_sentinels=True))
+    finally:
+        rec.close()
+
+    assert pre.counts["message_media_null_in_populated_column"] == 0
+    assert report.media_cells_backfilled == 0
+    assert report.media_columns_unmappable == []
 
 
 def test_repair_renumber_zero_sort_ids_spares_the_native_sentinel_row(tmp_path):

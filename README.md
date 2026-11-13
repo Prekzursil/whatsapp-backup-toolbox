@@ -27,7 +27,7 @@ This section is deliberately first, because this project is easy to overstate.
 | Pull from an Android phone over ADB | **Unverified against a real device in CI** | Tested against fakes/mocks only — no phone is touched by the test suite |
 | Extract from an iOS / iTunes backup | **Unverified against a real device in CI** | Tested against synthetic manifests only |
 | Write a **well-formed** crypt15 container | Works | `encrypt_crypt15()` seals the file as WhatsApp does (final 16 bytes = `md5` of all preceding bytes); `verify_seal()` checks any file keylessly. Measured 2026-11-06: 11/11 app-written backups verify, 0/12 containers this project wrote **before** that date do |
-| Pre-flight a merged payload for defects WhatsApp swallows silently | Works as a **library call**, not a command | `Reconciler.preflight()` → `blocker` / `defect` / `not-checked` findings, with opt-in `Reconciler.repair()`. **Nothing runs it for you**: no CLI subcommand, and `reconcile` does not call it. It is deliberately silent on states a phone-written store also has — see [docs/restore-reality.md §5a](docs/restore-reality.md) |
+| Pre-flight a merged payload for defects WhatsApp swallows silently | Works, **opt-in** | `wv.py preflight` (read-only) → `blocker` / `defect` / `not-checked` findings; `wv.py repair` applies only the fixes you name. **Nothing runs it for you** — `reconcile` does not call it. Measured 2026-11-13 against the phone's own store, row by row: `repair --all` changes no row the phone itself wrote. It is deliberately silent on states a phone-written store also has — see [docs/restore-reality.md §5a](docs/restore-reality.md) |
 | **Push a merged archive back onto a phone** | **Has never worked. Open problem.** | Nine attempts: key accepted, then WhatsApp 2.26.42's importer stalls with no progress percentage, forever. Root cause now measured — a 16-byte integrity seal our encryptor filled with zeros, behind an `if` with no `else` in the app's own code. The fix is **untested on a device**; no restore has succeeded. Read [docs/restore-reality.md](docs/restore-reality.md) before you plan anything around this |
 
 **Coverage is measured, not asserted.** See [Tests and coverage](#tests-and-coverage)
@@ -127,7 +127,7 @@ decrypter, which *does* write `<file>-decrypted.db` next to the original.
 
 ## Quickstart B — the `wv.py` CLI
 
-Six subcommands. Run `python wv.py <command> --help` for the full options of each.
+Nine subcommands. Run `python wv.py <command> --help` for the full options of each.
 
 ```bash
 python wv.py --help
@@ -223,9 +223,11 @@ python wv.py preflight Reconciled-store.db
 
 Checks the invariants WhatsApp's own importer enforces. A blocker does **not**
 fail loudly on restore — the app catches the `SQLiteConstraintException` per
-index and only logs it, leaving a silently de-indexed database. Each finding
-names the exact `repair` flag that fixes it, and a check whose inputs are
-missing reports `NOT-CHECKED` rather than `0`.
+index and only logs it, leaving a silently de-indexed database. A finding with
+an automatic fix names its `repair` flag; one without prints no repair line —
+the tool never offers a fix that would have to invent a value, or merge two
+contacts on a guess — and a check whose inputs are missing reports
+`NOT-CHECKED` rather than `0`.
 
 The payload is opened through a `?mode=ro` URI, so inspecting it cannot change
 it. That matters: the ordinary `Reconciler` constructor adds four merge indexes,
@@ -249,6 +251,17 @@ discovered pointer columns, 615,235 `message` rows before and after, and
 afterwards zero pointers at a removed row. The app's own
 `CREATE UNIQUE INDEX jid_raw_string_index` went from `IntegrityError` to
 accepted.
+
+The rule every repair must keep: it may change rows the merge added, never a row
+the phone's own WhatsApp wrote. Measured 2026-11-13 against the phone's own
+decrypted store, every row of 310 tables matched by `rowid`: on a copy of the
+merged payload `--all` deleted or changed **no** genuine row, and on a copy of
+the phone's store it changed **no row at all**. The first version of
+`--backfill-media-sentinels` failed exactly this check — it rewrote 287,657
+genuine cells — and was fixed; see
+[docs/restore-reality.md §5a](docs/restore-reality.md). Rows are not the whole
+file: that same run left this tool's four merge indexes behind in a store that
+had none — see "What that gate does not see" in the same section.
 
 ### 8. Check a backup's integrity seal (keyless)
 

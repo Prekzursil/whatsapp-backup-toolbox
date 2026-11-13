@@ -443,6 +443,11 @@ class _Check:
     params: Tuple[object, ...] = ()
 
 
+def _format_groups(groups: Iterable[List[str]]) -> str:
+    """``"(a, b); (c, d)"`` -- cohort groups for a finding's detail text."""
+    return "; ".join("(%s)" % ", ".join(columns) for columns in groups)
+
+
 def _placeholders(values: Iterable[object]) -> str:
     """``"?, ?, ?"`` for ``values`` -- a bound IN-list, never interpolation."""
     return ", ".join("?" * len(tuple(values)))
@@ -649,9 +654,15 @@ _REPAIRS: Tuple[Tuple[str, Tuple[Tuple[str, Tuple[str, ...]], ...]], ...] = (
         "backfill_receipt_server_timestamp",
         (("message", ("receipt_server_timestamp",)),),
     ),
-    ("backfill_media_sentinels", (("message_media", ()),)),
+    # message_row_id: the cohort fingerprint SQL in _media_null_cohorts reads
+    # it, so a table without it cannot be scoped and the repair must not run.
+    ("backfill_media_sentinels", (("message_media", ("message_row_id",)),)),
     ("renumber_zero_sort_ids", (("message", ("_id", "sort_id")),)),
 )
+
+#: ``{repair name: requirements}`` -- the same table as :data:`_REPAIRS`, keyed
+#: for the one place that must ask about a repair before the loop reaches it.
+_REPAIR_NEEDS = dict(_REPAIRS)
 
 
 # ---------------------------------------------------------------------------
@@ -895,9 +906,11 @@ class RepairReport:
             values replaced with the native ``-1`` sentinel.
         media_cells_backfilled: NULL ``message_media`` cells filled from a
             value the store itself proves is that column's constant.
-        media_columns_unmappable: ``message_media`` columns left NULL
-            because this store carries no single constant for them, so any
-            fill would be fabricated. Reported on purpose -- see
+        media_columns_unmappable: ``message_media`` cohort columns this
+            store carries no single exact constant for, so any fill would be
+            fabricated. A cohort group containing one is left whole -- its
+            provable columns stay NULL too -- so the preflight keeps
+            reporting the gap. Reported on purpose -- see
             :meth:`Reconciler._repair_backfill_media_sentinels`.
         sort_ids_renumbered: ``sort_id = 0`` rows given a fresh ordering key.
     """
@@ -968,6 +981,9 @@ class Reconciler:
         """
         self.target_path = str(target_path)
         self._read_only = bool(read_only)
+        # Taken by repair() before any repair runs; see
+        # _repair_backfill_media_sentinels for why it cannot be recomputed.
+        self._media_cohort_snapshot: List[Tuple[List[str], int]] = []
         self._target_file = Path(self.target_path).resolve()
         if self._read_only:
             # No mkdir, no CREATE: a read-only open of a path that is not
@@ -1894,11 +1910,16 @@ class Reconciler:
         nor are the 5 columns that are NULL in all 71,530 rows, which
         WhatsApp does not write either.
 
-        The row-set is compared by the fingerprint
-        ``(count, sum, min, max)`` of the NULL rows' ``message_row_id``,
-        which is a heuristic: a fingerprint collision would over-report.
-        It only affects this read-only report -- the repair independently
-        requires a proven constant before it writes anything.
+        The groups come from :meth:`_media_null_cohorts`, which the repair
+        uses too -- on a snapshot :meth:`repair` takes before any repair runs
+        -- so the repair can only ever write cells this check reports.
+        Independent cohorts are reported as separate groups. The finding
+        advertises ``backfill_media_sentinels`` only when at least one group
+        holds a single exact constant in *every* column (the repair fills a
+        group completely or not at all); otherwise its repair field is empty,
+        because the repair could fill nothing. Measured on the campaign's v5
+        store: one group of 15 columns, every one varying natively (2 to
+        53,829 distinct values), so the honest state is "reported, no fix".
 
         Args:
             report: Report to append to (mutated in place).
@@ -1916,12 +1937,84 @@ class Reconciler:
                         if not cols
                         else "not checked: target lacks message_media.message_row_id"
                     ),
-                    repair="backfill_media_sentinels",
+                    # No flag: the repair needs the same column and reports
+                    # itself not-applicable on this target.
+                    repair="",
                 )
             )
             return
-        cohorts: Dict[Tuple[object, ...], List[str]] = {}
-        nulls_by_col: Dict[str, int] = {}
+        groups = self._media_null_cohorts(cols)
+        total = sum(len(columns) * nulls for columns, nulls in groups)
+        report.counts[_MEDIA_NULL_CODE] = total
+        if not total:
+            return
+        provable = [
+            columns
+            for columns, _nulls in groups
+            if all(self._media_proven_constant(c)[0] for c in columns)
+        ]
+        if len(provable) == len(groups):
+            outcome = (
+                " In this store every group can be filled: each of its "
+                "columns holds a single proven value."
+            )
+        elif provable:
+            outcome = (
+                " %d of %d group(s) can be filled (every column holds a single "
+                "proven value): %s; the others have a column with none, so "
+                "they stay NULL and stay reported."
+                % (len(provable), len(groups), _format_groups(provable))
+            )
+        else:
+            outcome = (
+                " In this store no group holds a single proven value in every "
+                "column, so no repair can fill them without fabricating one; "
+                "they stay NULL and are reported only."
+            )
+        report.findings.append(
+            PreflightFinding(
+                code=_MEDIA_NULL_CODE,
+                severity=SEV_DEFECT,
+                count=total,
+                detail=(
+                    "NULL cells across %d message_media column(s) in %d "
+                    "group(s), each group NULL on exactly the same rows: %s "
+                    "-- the signature of a writer that skipped a block of "
+                    "columns. WhatsApp's own writer leaves these non-NULL on "
+                    "every media row it writes."
+                    % (
+                        sum(len(columns) for columns, _nulls in groups),
+                        len(groups),
+                        _format_groups([columns for columns, _nulls in groups]),
+                    )
+                    + outcome
+                ),
+                repair="backfill_media_sentinels" if provable else "",
+            )
+        )
+
+    def _media_null_cohorts(self, cols: List[str]) -> List[Tuple[List[str], int]]:
+        """Groups of ``message_media`` columns NULL on exactly the same rows.
+
+        A column qualifies only when it has NULL *and* non-NULL cells (an
+        all-NULL column is a column WhatsApp does not write either) and at
+        least one other column is NULL on precisely the same rows; each such
+        set of columns is one group. Independent cohorts stay separate.
+
+        Two stages. The fingerprint ``(count, sum, min, max)`` of the NULL
+        rows' ``message_row_id`` buckets the candidates cheaply; then every
+        bucket is split by an exact row-by-row comparison, because a
+        fingerprint collision is possible and :meth:`_repair_backfill_media_sentinels`
+        writes exactly what this returns -- a collision must not widen a write.
+
+        Args:
+            cols: The ``message_media`` columns (``message_row_id`` included).
+
+        Returns:
+            ``[(columns, NULL cells per column), ...]`` -- columns sorted
+            within a group, groups sorted by their columns.
+        """
+        buckets: Dict[Tuple[object, ...], List[str]] = {}
         for col in cols:
             quoted = self._q(col)
             row = self._conn.execute(
@@ -1934,29 +2027,59 @@ class Reconciler:
             ).fetchone()
             if not (row[0] and row[1]):
                 continue
-            nulls_by_col[col] = int(row[0])
-            cohorts.setdefault((int(row[0]), row[2], row[3], row[4]), []).append(col)
-        shared = sorted(
-            col for group in cohorts.values() if len(group) > 1 for col in group
+            buckets.setdefault((int(row[0]), row[2], row[3], row[4]), []).append(col)
+        found: List[Tuple[List[str], int]] = []
+        for fingerprint, bucket in buckets.items():
+            groups: List[List[str]] = []
+            for col in bucket:
+                for group in groups:
+                    if self._same_null_rows(group[0], col):
+                        group.append(col)
+                        break
+                else:
+                    groups.append([col])
+            found += [(sorted(g), int(fingerprint[0])) for g in groups if len(g) > 1]
+        return sorted(found)
+
+    def _same_null_rows(self, first: str, second: str) -> bool:
+        """``True`` when two ``message_media`` columns are NULL on the same rows."""
+        return not self._conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM message_media "
+            "WHERE (%s IS NULL) <> (%s IS NULL))"
+            % (self._q(first), self._q(second))  # nosec B608 - quoted
+        ).fetchone()[0]
+
+    def _media_proven_constant(self, col: str) -> Tuple[bool, object]:
+        """Whether every non-NULL cell of ``col`` holds one and the same value.
+
+        "Same" is exact: same storage class and same bytes. A plain
+        ``COUNT(DISTINCT col)`` honours the column's collation and compares
+        numbers by value, so ``'Img'``/``'IMG'`` under ``COLLATE NOCASE`` and
+        ``0``/``0.0`` in an untyped column each count as one value -- and a
+        fill would then write a case or a type the store never held.
+
+        Args:
+            col: A ``message_media`` column.
+
+        Returns:
+            ``(True, value)`` when exactly one exact non-NULL value exists,
+            else ``(False, None)``.
+        """
+        quoted = self._q(col)
+        distinct = self._conn.execute(
+            "SELECT DISTINCT typeof(%s), CAST(%s AS BLOB) FROM message_media "
+            "WHERE %s IS NOT NULL LIMIT 2"
+            % (quoted, quoted, quoted)  # nosec B608 - identifier quoted via _q
+        ).fetchall()
+        if len(distinct) != 1:
+            return False, None
+        return (
+            True,
+            self._conn.execute(
+                "SELECT %s FROM message_media WHERE %s IS NOT NULL LIMIT 1"
+                % (quoted, quoted)  # nosec B608 - identifier quoted via _q
+            ).fetchone()[0],
         )
-        total = sum(nulls_by_col[col] for col in shared)
-        report.counts[_MEDIA_NULL_CODE] = total
-        if total:
-            report.findings.append(
-                PreflightFinding(
-                    code=_MEDIA_NULL_CODE,
-                    severity=SEV_DEFECT,
-                    count=total,
-                    detail=(
-                        "NULL cells across %d message_media column(s) that are "
-                        "NULL on exactly the same rows (%s) -- the signature of "
-                        "a writer that skipped a block of columns. WhatsApp's "
-                        "own writer leaves these non-NULL on every media row it "
-                        "writes." % (len(shared), ", ".join(shared))
-                    ),
-                    repair="backfill_media_sentinels",
-                )
-            )
 
     def _missing_requirements(
         self, needs: Tuple[Tuple[str, Tuple[str, ...]], ...]
@@ -2375,6 +2498,18 @@ class Reconciler:
         self._require_writable("repair")
         opts = options or RepairOptions()
         report = RepairReport()
+        # The media NULL cohorts are taken NOW, before any repair runs.
+        # drop_impossible_media deletes media rows, and cohorts recomputed
+        # afterwards can include columns the preflight never reported
+        # (adversarial review, 13.11.2026). Only taken when the repair will
+        # actually run, because on a ~70k-row table it costs seconds.
+        self._media_cohort_snapshot = []
+        if opts.backfill_media_sentinels and not self._missing_requirements(
+            _REPAIR_NEEDS["backfill_media_sentinels"]
+        ):
+            self._media_cohort_snapshot = self._media_null_cohorts(
+                self._columns(self._conn, "message_media")
+            )
         try:
             for name, needs in _REPAIRS:
                 if not getattr(opts, name):
@@ -2553,46 +2688,52 @@ class Reconciler:
         ).rowcount
 
     def _repair_backfill_media_sentinels(self, report: RepairReport) -> None:
-        """Fill NULL ``message_media`` cells -- only where the store proves
-        the value.
+        """Fill the media NULL *cohort* groups the store fully proves.
 
-        A column is filled only when every non-NULL value it holds in this
-        store is the *same* value: that constant is then a measured sentinel,
-        not a guess. A column that varies, or that is entirely NULL, is
-        appended to ``media_columns_unmappable`` and left alone.
+        Scope is the cohort groups :meth:`repair` snapshotted before any
+        repair ran (columns NULL on exactly the same rows: one writer
+        skipping a block) and nothing else. A NULL outside them is native
+        shape, not a gap. The first version scoped to "any column whose
+        non-NULL values are all equal", and on the campaign's v5 store
+        (real-data run 2026-11-13) that rewrote 287,657 cells in 65,831
+        WhatsApp-written media rows -- e.g. ``metadata_url`` is NULL in
+        65,831 of the phone's own 65,866 media rows and ``''`` in 35, so
+        equal non-NULL values prove nothing about the NULLs. It also never
+        touched the 15 columns the preflight actually reports.
 
-        This is where the brief's "backfill the 15 message_media columns" ask
-        is honestly only half-satisfiable, and the measurement says so: of
-        the 15 columns that are non-NULL in 65,800/65,800 WhatsApp-written
-        media rows and NULL in all 5,664 of ours, NONE is constant natively
-        -- they carry between 2 (``transcoded``, ``has_streaming_sidecar``)
-        and 53,770 (``media_key_timestamp``) distinct values. There is no
-        sentinel to copy, so filling them would be fabrication and this
-        repair refuses. The columns that *are* constant in-store
-        (measured in v5: ``first_viewed_timestamp``=0, ``metadata_url``='',
-        ``media_key_domain``=0, ``premium_message``=0, ``is_offloaded``=0)
-        are the ones it fills.
+        Three rules, each from a measured failure:
+
+        * **Snapshot, not recompute.** ``drop_impossible_media`` runs first
+          and deletes media rows; cohorts recomputed afterwards can include
+          columns the preflight never reported. With the snapshot, every
+          filled cell was a reported cell: a deletion removes NULL cells, it
+          never adds one.
+        * **A group is filled completely or not at all.** Filling the
+          provable half dissolves the group -- the unprovable column no
+          longer shares its row-set with anything -- and the next preflight
+          goes silent while the gap is still there.
+        * **Proven means exact** (:meth:`_media_proven_constant`), and the
+          proof is taken at fill time, after any media drop, so evidence on
+          rows WhatsApp's own type partition rules out does not count.
+
+        Measured on v5: one group of 15 columns, every one varying natively
+        (2 to 53,829 distinct values), so on that store this repair --
+        correctly -- fills nothing and reports all 15.
         """
-        for col in self._columns(self._conn, "message_media"):
-            quoted = self._q(col)
-            nulls, distinct = self._conn.execute(
-                "SELECT SUM(%s IS NULL), COUNT(DISTINCT %s) FROM message_media"
-                % (quoted, quoted)  # nosec B608 - identifier quoted via _q
-            ).fetchone()
-            if not nulls:
+        for columns, _nulls in self._media_cohort_snapshot:
+            proofs = {col: self._media_proven_constant(col) for col in columns}
+            unproven = [col for col in columns if not proofs[col][0]]
+            if unproven:
+                report.media_columns_unmappable += unproven
                 continue
-            if distinct != 1:
-                report.media_columns_unmappable.append(col)
-                continue
-            value = self._conn.execute(
-                "SELECT %s FROM message_media WHERE %s IS NOT NULL LIMIT 1"
-                % (quoted, quoted)  # nosec B608 - identifier quoted via _q
-            ).fetchone()[0]
-            report.media_cells_backfilled += self._conn.execute(
-                "UPDATE message_media SET %s = ? WHERE %s IS NULL"
-                % (quoted, quoted),  # nosec B608 - identifier quoted via _q
-                (value,),
-            ).rowcount
+            for col in columns:
+                quoted = self._q(col)
+                report.media_cells_backfilled += self._conn.execute(
+                    "UPDATE message_media SET %s = ? WHERE %s IS NULL"
+                    % (quoted, quoted),  # nosec B608 - identifier quoted via _q
+                    (proofs[col][1],),
+                ).rowcount
+        report.media_columns_unmappable.sort()
 
     def _repair_renumber_zero_sort_ids(self, report: RepairReport) -> None:
         """Give every ``sort_id = 0`` row a fresh ordering key.

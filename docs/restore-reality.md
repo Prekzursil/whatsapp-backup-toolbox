@@ -417,25 +417,24 @@ it is invisible from the UI and it is not what a failure looks like.
 ### The pre-flight validator
 
 `Reconciler.preflight()` runs the checks listed below against a target store and
-returns a `PreflightReport`. It is **opt-in**: nothing calls it for you — not
-`reconcile`, not `verify`, and there is no CLI subcommand for it.
+returns a `PreflightReport`; `python wv.py preflight <store>` runs it from the
+CLI. It is **opt-in**: nothing calls it for you — not `reconcile`, not `verify`.
 
 ```python
 from Utility.reconciler import Reconciler
 
-rec = Reconciler("a-copy-of-your-store.db")   # see the caution below
+rec = Reconciler("your-store.db", read_only=True)   # ?mode=ro: creates nothing
 report = rec.preflight()
 print(report.restorable, report.blockers, report.defects, report.not_checked)
 rec.close()
 ```
 
-> **Caution, measured 2026-11-06: `preflight()` only reads, but constructing a
-> `Reconciler` writes.** The constructor creates its merge indexes on the target,
-> so the file's bytes change even if you only intended to inspect it — verified
-> by hashing a store before and after `Reconciler(path)` + `preflight()`. Point
-> it at a **copy**, never at an archive you are treating as a file of record. If
-> you want a genuinely read-only look, run the SQL below against
-> `file:…?mode=ro` yourself.
+> **Caution, measured 2026-11-06: the *default* constructor writes.**
+> `Reconciler(path)` creates its merge indexes on the target, so the file's bytes
+> change even if you only intended to inspect it — verified by hashing a store
+> before and after `Reconciler(path)` + `preflight()`. Pass `read_only=True`
+> (what `wv.py preflight` does; its sha256 was measured unchanged) or point it at
+> a **copy**, never at an archive you are treating as a file of record.
 
 Its design is the part worth copying, because it is what makes it trustworthy:
 
@@ -466,7 +465,7 @@ The checks, in report order:
 | `message_sort_id_zero` | defect | `renumber_zero_sort_ids` |
 | `message_receipt_server_timestamp_null` | defect | `backfill_receipt_server_timestamp` |
 | `jid_raw_string_blank` | defect | — |
-| `message_media_null_in_populated_column` | defect | `backfill_media_sentinels` |
+| `message_media_null_in_populated_column` | defect | `backfill_media_sentinels` — offered only when a cohort column holds a single proven value. On the v5 payload none of the 15 does, so the finding carries **no** flag and says why |
 
 `Reconciler.repair(RepairOptions…)` applies the named repairs and returns a
 `RepairReport`. Repairing is a **write** to the target, so work on a copy.
@@ -476,6 +475,104 @@ reports `restorable=True` with zero findings; a store seeded with one duplicate
 `raw_string` plus one row of each defect class reports `restorable=False`, 1
 blocker and 5 defects, each code firing once. A validator nobody has watched
 reject something is not a validator.
+
+### The genuine-row invariant, measured on real data (2026-11-13)
+
+Fixture tests prove a repair does what its code says. They cannot prove the code
+says the right thing about a real store — and on 2026-11-13 one repair did not,
+behind 1,025 passing tests at 100% line and branch coverage.
+
+**The invariant:** a repair may change rows the merge added; it must never delete
+or change a row the phone's own WhatsApp wrote. It is checked by matching every
+row of every ordinary table by `rowid`, on every common column, against the
+phone's own decrypted store (603,486 messages) — 310 tables.
+
+**What the merge itself did** (v5 payload vs the phone's store): 0 genuine rows
+lost and 0 changed, in any table. Everything it added sits above the phone's
+highest `rowid` — 11,749 `message`, 5,664 `message_media`, 65 `chat` and 65 `jid`
+rows — none inserted into a gap.
+
+**What the seven repairs did to a copy of that payload, as first written** —
+run one at a time (`wv.py repair --<flag>`, in the order below), each step
+measured before the next; `repair --all` on a copy of the phone's own store
+reproduced the media figure exactly (287,657 cells in 65,831 rows):
+
+| Repair | Genuine rows changed | Merged rows changed |
+|---|---|---|
+| `dedupe_jids` | 0 | 48 `jid` removed; 1,890 `message.sender_jid_row_id` and 48 `chat.jid_row_id` re-pointed |
+| `drop_impossible_media` | 0 | 4,531 `message_media` removed |
+| `normalise_inbound_status` | 0 | 3,348 |
+| `backfill_receipt_server_timestamp` | 0 | 11,749 |
+| `prune_out_of_vocabulary_jids` | 0 | 15 `jid` and 15 empty `chat` removed |
+| `renumber_zero_sort_ids` | 0 | 0 — the only `sort_id = 0` row is the `_id = 1` sentinel, identical in the phone's store |
+| **`backfill_media_sentinels`** | **287,657 cells in 65,831 rows** | 5,665 cells |
+
+Throughout, the message set was unchanged (a hash over `(key_id, from_me,
+timestamp)` identical before and after), both app `UNIQUE` index DDLs were
+accepted afterwards and `integrity_check` returned `ok` — and the run still
+rewrote genuine data. A zero-loss proof is blind to this class of damage by
+design.
+
+**The defect.** The first `backfill_media_sentinels` filled every NULL in any
+`message_media` column whose non-NULL values were all equal. Equal non-NULL
+values prove nothing about the NULLs: `metadata_url` is NULL in 65,831 of the
+phone's own 65,866 media rows and `''` in the other 35, so the repair overwrote
+65,831 genuine NULLs with `''` — likewise `first_viewed_timestamp`,
+`media_key_domain`, `premium_message` and `is_offloaded`. It never touched the
+15 columns the preflight finding is actually about (all 15 vary natively), so
+that finding survived the repair and went on recommending it.
+
+**The fix (2026-11-13).** The repair is confined to the preflight's cohort
+groups — columns NULL on exactly the same rows, now verified row by row instead
+of by a `(count, sum, min, max)` fingerprint that could collide. Three further
+rules came out of an independent adversarial review of that first fix, each
+reproduced as a failing test before it was changed:
+
+- the groups are **snapshotted before any repair runs** — `--all` drops
+  impossible media rows first, and groups recomputed afterwards could include
+  columns the preflight never reported;
+- a group is filled **completely or not at all** — filling its provable half
+  dissolves the group and the next preflight goes silent while the gap remains;
+- "proven" means the **same value byte for byte and type for type** —
+  `COUNT(DISTINCT …)` treated `'Img'`/`'IMG'` under `COLLATE NOCASE`, and `0`/`0.0`,
+  as one value.
+
+On the v5 payload there is one group of 15 columns and none is constant (2 to
+53,829 distinct values), so the repair fills nothing and names them, and the
+finding no longer advertises a repair.
+
+**The gate, seen to fail.** The check above is a script kept with the campaign's
+evidence rather than in this repository, because it needs a real store:
+copy a target, run `wv.py repair --all` on the copy, compare with the phone's
+store, and fail on any genuine row deleted or changed — or, when the target *is*
+the phone's store, on any change at all.
+
+| Code | Target | Result |
+|---|---|---|
+| `2daed32` (first version) | the phone's own store | **FAILED** — 65,831 genuine `message_media` rows changed |
+| fixed | the phone's own store | **PASS** — `repair --all` is a no-op on all 310 tables |
+| fixed | the merged v5 payload | **PASS** — 0 genuine rows deleted or changed |
+
+Run that comparison before trusting any new repair. A repair that is not a
+no-op on a store WhatsApp wrote is changing something WhatsApp considers normal.
+
+**What that gate does not see: schema objects.** It compares rows. `wv.py repair`
+opens the store writable, and the default constructor adds four merge indexes —
+`idx_chat_jid_row_id`, `idx_jid_raw_string`, `idx_message_chat_row_id`,
+`idx_message_key_id` — to a file that had none: measured 2026-11-13, both the
+phone's own store and the v5 payload carry **0** explicit indexes, and both
+repaired copies carry these 4 (+43.9 MB on the phone's 724,455,424-byte
+store). Whether the
+importer minds is not established; a payload meant for a device should match
+the device's own shape, so drop them before building a container from it:
+
+```sql
+DROP INDEX IF EXISTS idx_chat_jid_row_id;
+DROP INDEX IF EXISTS idx_jid_raw_string;
+DROP INDEX IF EXISTS idx_message_chat_row_id;
+DROP INDEX IF EXISTS idx_message_key_id;
+VACUUM;
+```
 
 ### The queries, and the native baseline that justifies each one
 
@@ -539,13 +636,14 @@ rather than merging them silently.
 
 These states look alarming and are **native-normal** — a phone-written store has
 them too, in the same shapes. Re-measured side by side for this document on
-2026-11-06:
+2026-11-06 (the last row was added, and measured, on 2026-11-13):
 
 | State | Native | Merged | Why it is not a defect |
 |---|---|---|---|
 | Orphan messages whose `chat_row_id` resolves to no chat | 12,233 | 12,233 | **Identical in both.** WhatsApp ships them |
 | `received_timestamp = 0` | 88,684 | 88,685 (v5 lineage; the 615,676-message `24-reconciled-store` lineage measures 88,888) | Native's own value for most rows |
 | `sort_id = 0` on the `_id=1` sentinel row | 1 | 1 | The sentinel is supposed to be there |
+| `message.sender_jid_row_id = 0` | 151,055 | 151,055 | WhatsApp's own "no separate sender" value (one-to-one chats, own messages). Not a dangling pointer — a check that counts it as one is a false alarm, and one did on 2026-11-13 |
 
 ```sql
 -- the two queries behind the first two rows
@@ -583,9 +681,9 @@ publish both numbers, as above, so the next person can falsify yours.
 Be precise about the boundary:
 
 - `Reconciler.preflight()` and `Reconciler.repair()` **exist** as library calls,
-  with the severities and repairs listed above.
-- **No CLI subcommand runs them** — the CLI still has exactly six parsers — and
-  **nothing runs them automatically.** A `reconcile` that merges a defective
+  with the severities and repairs listed above, and as the `wv.py preflight`
+  (read-only) and `wv.py repair` (opt-in, mutating) subcommands.
+- **Nothing runs them automatically.** A `reconcile` that merges a defective
   payload reports success, and a `verify` PASS says nothing about any of this: it
   compares identity pairs only
   ([architecture.md §4](architecture.md#4-guarantee-1--the-zero-loss-proof)).
@@ -606,8 +704,10 @@ Be clear about the surface, because the gap between "there is a function" and
   that produces a key-acceptable crypt15 file, plus the keyless `compute_seal()`
   and `verify_seal()` helpers (§3a). A file it writes is *well-formed*. That is
   not the same as *restorable*, and nothing here has restored one.
-- **There is no `wv.py encrypt` subcommand** — verified: the CLI has exactly six
-  parsers (`acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `view`).
+- **There is no `wv.py encrypt` subcommand** — verified 2026-11-13: the CLI has
+  nine parsers (`acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `preflight`,
+  `repair`, `verify-seal`, `view`), and none of them creates or re-encrypts a
+  container (`acquire` only copies existing backup files).
 - **There is no restore, push, or write-to-device command anywhere**, and none is
   planned while §2 stands. Nothing in this project modifies a connected phone.
 
@@ -668,6 +768,20 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
 - **The unexplained ~190 CPU-minutes** (§3b). Not accounted for by any
   hypothesis, including the seal. Until it has an owner, no fix should be
   described as a cure.
+- **Unattributed group messages in the merged payload** (measured 2026-11-13,
+  read-only). 2,779 merged *incoming* group messages — 1,710 text, 1,069 system,
+  across 167 groups — have `sender_jid_row_id IS NULL`; the phone's own writer
+  attributes 446,594 of its 446,595 incoming group messages. Restored as-is,
+  those 1,710 texts would be expected to show no sender — inferred from the
+  schema, not tested on a device. `preflight` does not check this yet
+  and no repair exists. Probed read-only across the campaign's nine earlier
+  stores: the **1,069 system messages** all carry their sender in the earlier
+  merged lineages, so the native-base rebuild dropped it and it is recoverable;
+  the **1,710 texts** (1,700 distinct `key_id`s) have no sender in any of them —
+  never captured by any merge. The original iPhone source is the remaining
+  place to look; not yet established. A further 3,895 merged rows hold NULL where the native
+  writer stores `0` (one-to-one chats and own messages); whether the app treats
+  the two differently is unknown.
 - **An older WhatsApp build.** The behaviour was observed on 2.26.42; an earlier
   build may import differently, after which the phone's native device-transfer
   feature could carry the result forward. Unverified — and side-loading an old

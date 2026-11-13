@@ -51,8 +51,8 @@ the media bytes do not.
 | "Restore a merged archive to a phone" | **Has never worked.** Key accepted, then the importer stalls forever with no progress percentage on WhatsApp 2.26.42. Root cause measured 2026-11-06 (a 16-byte `md5` integrity seal this project wrote as zeros, enforced by an `if` with no `else` in the app's own code); the resulting fix is **untested on a device**. Still an open problem — see [restore-reality.md](restore-reality.md) |
 | "The container seal fix means restore works now" | **No.** A verifying seal is necessary, not sufficient. It buys passage through one gate; everything past that gate is code these files have never executed, and the merged payload carries its own defects ([restore-reality.md §5a](restore-reality.md)). Calibrated: ~75–85% past the gate, ~55–70% to completion — both untested on a device |
 | "Supports crypt12" | **Not in the CLI or the new decryptor.** `detect_format()` returns `unknown` and `wv.py decrypt` exits 1. A legacy vendored code path exists for the GUI fall-through and is **untested here** |
-| "Re-encrypt from the command line" | There is **no `wv.py encrypt`** (verified: the CLI registers exactly six subparsers). `Decryptor.encrypt_crypt15()` is a library function and a test fixture, not a CLI feature |
-| "`reconcile` or `verify` checks the merged payload for defects" | **No — not automatically, and not from the CLI.** `verify` is a set proof on `(jid, key_id)` identity pairs (§4) and `reconcile` will happily merge a defective payload and report success. A real validator exists as a **library call** — `Reconciler.preflight()`, with `blocker`/`defect`/`not-checked` severities and opt-in `Reconciler.repair()` — but nothing invokes it for you and no subcommand exposes it. See [restore-reality.md §5a](restore-reality.md) |
+| "Re-encrypt from the command line" | There is **no `wv.py encrypt`** (verified 2026-11-13: the CLI registers nine subparsers — `acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `preflight`, `repair`, `verify-seal`, `view` — and none creates or re-encrypts a container; `acquire` only copies existing backup files). `Decryptor.encrypt_crypt15()` is a library function and a test fixture, not a CLI feature |
+| "`reconcile` or `verify` checks the merged payload for defects" | **No — not automatically.** `verify` is a set proof on `(jid, key_id)` identity pairs (§4) and `reconcile` will happily merge a defective payload and report success. A real validator exists — `wv.py preflight` (read-only; `Reconciler.preflight()` in the library), with `blocker`/`defect`/`not-checked` severities, and opt-in `wv.py repair` — but nothing invokes it for you. See [restore-reality.md §5a](restore-reality.md) |
 | "Extracts the crypt14 key from your phone" | **No key extractor is shipped.** You must already have the 158-byte key file. Extractors install software on the phone; this project never writes to a device |
 | "Downloads your backup from Google Drive / iCloud" | **Not implemented.** You supply a local file. Nothing here talks to the network at all |
 | "Pushes media back to the phone" | Not implemented, and out of scope for the same reason as restore |
@@ -326,10 +326,10 @@ Two things to carry away rather than the numbers:
 Full treatment, with the queries and the measured native baselines:
 [restore-reality.md §5a](restore-reality.md).
 
-**Detectable, not gated.** `Reconciler.preflight()` checks all of the above (and
-`Reconciler.repair()` can fix most of them), but it is a library call that
-nothing invokes for you: no CLI subcommand exposes it, `reconcile` does not run
-it, and a merge of a defective payload still reports success. Treat a store as
+**Detectable, not gated.** `wv.py preflight` checks all of the above (and
+`wv.py repair` can fix most of them), but nothing invokes it for you:
+`reconcile` does not run it, and a merge of a defective payload still reports
+success. Treat a store as
 `NOT-CHECKED` until you have run it yourself —
 [restore-reality.md §5a](restore-reality.md) has the call and the severity model.
 

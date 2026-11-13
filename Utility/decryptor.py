@@ -16,7 +16,7 @@ crypt15 (E2E encrypted, WhatsApp >= 2.21)
     File layout (message store)::
 
         [varint header length][protobuf header][GCM ciphertext]
-        [16-byte tag][16-byte trailer]
+        [16-byte tag][16-byte seal]
 
     * the IV lives in the header protobuf right after the length varint
       and the 6-byte ``08 01 1a 12 0a 10`` prefix.  For the real-world
@@ -25,8 +25,13 @@ crypt15 (E2E encrypted, WhatsApp >= 2.21)
       header whose content is under 128 bytes has a 1-byte varint and
       slides the IV to [7:23]
     * the payload starts right after the header (header bytes + varint size)
-    * the 16-byte trailer after the GCM tag is NOT authenticated; it is
-      preserved verbatim on re-encryption (see the acceptance recipe below).
+    * the final 16 bytes are an **MD5 integrity seal** over every byte
+      that precedes them -- not an opaque "trailer".  They sit outside
+      the GCM input, so the tag does not authenticate them; that does
+      **not** make them optional, because WhatsApp's importer checks them
+      itself (see "The trailing 16 bytes" below).  Compute one with
+      :func:`compute_seal`, check one with :func:`verify_seal` -- neither
+      needs a key.
 
     Reference implementation:
     ``Whatsapp_Chat_Exporter/android_crypt.py`` (the ``whatsapp-chat-exporter``
@@ -53,31 +58,58 @@ crypt14 (pre-E2E, device key file)
 Plaintext ``msgstore.db``
     Pass-through: ``detect_format`` reports it; read it directly.
 
-Acceptance recipe (re-encryption, from the reunion campaign)
-------------------------------------------------------------
-``encrypt_crypt15`` implements the recipe required to make WhatsApp
-2.26.42+ **accept the key** of a re-encrypted backup (levels 6/9 are
-key-rejected outright):
+The trailing 16 bytes are md5(everything before them) — MEASURED
+----------------------------------------------------------------
+Read out of WhatsApp 2.26.42.74's own dex: ``X/AbstractC3101HAh.A02()``
+digests the file with ``MessageDigest.getInstance("MD5")`` over
+``file.length() - 16`` bytes, hex-encodes the final 16 bytes, and
+compares the two strings.  Its caller ``A03()`` puts the AES/GCM cipher,
+the ``InflaterInputStream``, the copy loop and the only progress callback
+of the encrypted path inside a single ``if`` on that comparison, with
+**no else** -- so a wrong value means nothing is decrypted and no
+progress is ever reported.  The field is therefore a keyless checksum of
+the file itself::
 
-1. zlib compression **level 1** — the compressed stream must start with
-   the bytes ``78 01``.
-2. The original file's 16-byte trailer after the GCM tag must be
-   preserved: pass it as the ``trailer`` argument.
-3. The header protobuf is copied from the source byte-identical; only the
-   IV slot is replaced (with a fresh random IV unless ``iv`` is given).
-   The slot is located from the header's own length varint, so a
-   re-encrypted file is always readable by ``decrypt_crypt15``.
+    seal = md5(varint + header + ciphertext + tag)
 
-What the recipe does NOT do (measured — do not overstate)
----------------------------------------------------------
-A key being accepted is not an archive being restored.  WhatsApp build
-2.26.42 has an undocumented importer gate: for a correctly re-encrypted
-synthetic or merged archive it accepts the key and then never completes
-the import.  Only a backup the WhatsApp app produced itself has been
-observed to restore.  Re-encryption here is therefore useful for
-archival, for round-trip verification and for feeding other tools --
-pushing a merged archive back onto a phone and having it restore is an
-unsolved research problem, not a capability of this module.
+Verified keylessly on this machine, on real files: an app-written
+``msgstore.db.crypt15`` has ``computed == stored``, while a file written
+by an earlier revision of this module -- which copied the *source*
+file's 16 bytes into the slot -- stores a value its own content cannot
+digest to.  Copying those bytes was never preservation of something
+unknowable; it was overwriting a checksum with another file's checksum.
+Two earlier defaults are now retired by measurement: 16 zero bytes, and
+"copy the donor's".  :func:`compute_seal`, :func:`verify_seal` and the
+``encrypt_crypt15`` default replace them, and an explicitly forced value
+that is not the real seal needs ``allow_broken_seal=True``.
+
+zlib level is a knob, not a conformance rule — MEASURED
+-------------------------------------------------------
+An earlier revision required compression level 1 so the stream would
+begin ``78 01``, and claimed other levels were rejected outright.  That
+is refuted: WhatsApp's own writer emits ``78 da`` (FLEVEL 3) on one
+backup and ``78 01`` (FLEVEL 0) on another, FLEVEL is informational by
+RFC 1950 §2.2, and the importer inflates with a bare
+``InflaterInputStream`` that never reads those bits.  ``encrypt_crypt15``
+takes a ``zlib_level`` argument; :data:`ZLIB_LEVEL_DEFAULT` is 1 only
+because it is the cheapest level on a multi-hundred-megabyte store, and
+nothing here asserts the resulting magic bytes.
+
+What this module does NOT claim (measured — do not overstate)
+-------------------------------------------------------------
+A seal that verifies is a container the importer will open, not an
+archive known to import.  Build 2.26.42's importer gate *is* the MD5
+comparison above, and every file this project wrote before this fix
+failed it -- which is why such a file could **accept the key** and then
+show no progress whatsoever: the decrypt loop behind that ``if`` never
+ran.  A correct seal is therefore necessary; nothing measured here makes
+it sufficient, because no import has been attempted with a correctly
+sealed merged archive.  Known payload-level defects (duplicate
+``jid.raw_string`` rows, ``message_media`` rows on text-only message
+types, NULL where WhatsApp's own writer stores a sentinel) all sit
+downstream of this gate and are tracked outside this module.  Getting a
+merged archive through the importer remains an unsolved research problem,
+not a capability of this module.
 
 This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -91,9 +123,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 import os
 import zlib
-from hashlib import sha256
+from hashlib import md5, sha256
 import hmac
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 from Cryptodome.Cipher import AES
 
@@ -103,15 +135,18 @@ __all__ = [
     "UnknownFormatError",
     "InvalidKeyError",
     "DecryptionFailedError",
+    "compute_seal",
+    "verify_seal",
     "CRYPT14_KNOWN_OFFSETS",
     "CRYPT15_IV_PREFIX_SIZE",
     "CRYPT15_IV_SIZE",
+    "CRYPT15_SEAL_SIZE",
     "CRYPT14_OFFSET_CANDIDATES",
     "CRYPT14_IV_SEARCH_LIMIT",
     "CRYPT14_DB_SEARCH_LIMIT",
     "CRYPT14_KEY_FILE_SIZE",
     "CRYPT14_MIN_SIZE",
-    "ZLIB_LEVEL_ACCEPTED",
+    "ZLIB_LEVEL_DEFAULT",
 ]
 
 # ---------------------------------------------------------------------------
@@ -120,10 +155,16 @@ __all__ = [
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
-#: Total bytes after the GCM ciphertext: 16-byte tag + 16-byte trailer.
+#: Total bytes after the GCM ciphertext: 16-byte tag + 16-byte seal.
 CRYPT15_FOOTER_SIZE = 32
 CRYPT15_TAG_SIZE = 16
 CRYPT15_TRAILER_SIZE = 16
+
+#: The same final 16 bytes as ``CRYPT15_TRAILER_SIZE``, named for what they
+#: actually are. "Trailer" was this module's old name for them and it is what
+#: made them look like opaque bytes to be carried over from another file; they
+#: are an MD5 digest of everything before them, and WhatsApp checks it.
+CRYPT15_SEAL_SIZE = CRYPT15_TRAILER_SIZE
 
 #: Minimum plausible crypt15 size (header >= 131 bytes, exporter's floor).
 CRYPT15_MIN_SIZE = 131
@@ -184,8 +225,20 @@ def _build_crypt14_offset_candidates() -> Tuple[Tuple[int, int], ...]:
 #: constants above).
 CRYPT14_OFFSET_CANDIDATES = _build_crypt14_offset_candidates()
 
-#: zlib level mandated by the acceptance recipe (magic bytes 78 01).
-ZLIB_LEVEL_ACCEPTED = 1
+#: Default zlib level for :meth:`Decryptor.encrypt_crypt15` -- a PREFERENCE,
+#: not a conformance rule, and overridable per call via ``zlib_level``.
+#:
+#: 1 is chosen for cost: it is the cheapest level on a multi-hundred-megabyte
+#: store. It is NOT chosen to make the stream start ``78 01``. That old claim
+#: is refuted by WhatsApp's own writer, which emits ``78 da`` on one backup and
+#: ``78 01`` on another; FLEVEL is informational (RFC 1950 §2.2) and the
+#: importer's bare ``InflaterInputStream`` never reads it. Do not re-introduce
+#: an assertion on the magic bytes -- it would pin a preference as a gate.
+ZLIB_LEVEL_DEFAULT = 1
+
+#: Bounds zlib itself accepts: -1 (library default) through 9.
+ZLIB_LEVEL_MIN = -1
+ZLIB_LEVEL_MAX = 9
 
 #: Fallback suffix of a crypt15 header protobuf, used by
 #: :meth:`Decryptor.encrypt_crypt15` only when the caller supplies no
@@ -350,6 +403,98 @@ def _inflate_to_sqlite(compressed: bytes) -> bytes:
     return db
 
 
+# ---------------------------------------------------------------------------
+# The integrity seal -- keyless, and a gate in WhatsApp's own importer
+# ---------------------------------------------------------------------------
+
+
+def compute_seal(*sealed_parts: bytes) -> bytes:
+    """MD5 over every byte that precedes a backup's 16-byte seal.
+
+    Keyless by construction: no key, IV or GCM tag is involved, so a seal
+    can be produced and checked by anything that can read the file --
+    including on a backup this machine holds no key for.
+
+    Pass the leading bytes in file order, either whole
+    (``compute_seal(data[:-16])``) or piecewise
+    (``compute_seal(header, ciphertext, tag)``).  The piecewise form is
+    what :meth:`Decryptor.encrypt_crypt15` uses, so a multi-hundred-
+    megabyte file is never concatenated just to be digested.
+
+    MD5 is not a choice here and ``usedforsecurity=False`` is not a
+    waiver: this reproduces a checksum WhatsApp's own importer computes
+    with MD5, so no other digest would compare equal.  Nothing in this
+    module relies on it being collision-resistant.
+    """
+    digest = md5(usedforsecurity=False)
+    for part in sealed_parts:
+        digest.update(part)
+    return digest.digest()
+
+
+def _require_sealable(size: int) -> None:
+    """Refuse an input with no room for a 16-byte seal."""
+    if size < CRYPT15_SEAL_SIZE:
+        raise ValueError(
+            "a sealed file is at least %d bytes, got %d" % (CRYPT15_SEAL_SIZE, size)
+        )
+
+
+def verify_seal(
+    path_or_bytes: Union[str, bytes, bytearray, memoryview, os.PathLike],
+    *,
+    chunk_size: int = 1 << 20,
+) -> Tuple[bool, str, str]:
+    """Check a backup against its own seal.
+
+    Args:
+        path_or_bytes: a path (``str`` / ``os.PathLike``) or the file's
+            bytes.  No key is required either way.
+        chunk_size: read size when digesting a path.  A real backup is
+            hundreds of megabytes, so a path is streamed rather than read
+            whole; mainly a test hook.
+
+    Returns:
+        ``(ok, computed_hex, stored_hex)``.  Both digests come back
+        whether or not they match, because "what it stored versus what it
+        should have stored" is the whole diagnostic -- and a bare False
+        would send the reader guessing again.
+
+    Raises:
+        ValueError: the input is shorter than the seal, so there is
+            nothing to check -- or it is neither a path nor a buffer.
+    """
+    if isinstance(path_or_bytes, (bytes, bytearray, memoryview)):
+        data = bytes(path_or_bytes)
+        _require_sealable(len(data))
+        stored = data[-CRYPT15_SEAL_SIZE:]
+        computed = compute_seal(data[:-CRYPT15_SEAL_SIZE])
+    elif not isinstance(path_or_bytes, (str, os.PathLike)):
+        # Builtin ``open()`` accepts an int as a file DESCRIPTOR, so
+        # ``verify_seal(5)`` would quietly digest whatever fd 5 happens to
+        # be -- and ``os.path.getsize(5)`` would stat it too.  Nothing good
+        # is reachable that way; name the mistake instead.
+        raise ValueError(
+            "verify_seal() takes a path or the file's bytes, got %r"
+            % type(path_or_bytes).__name__
+        )
+    else:
+        size = os.path.getsize(path_or_bytes)
+        _require_sealable(size)
+        sealed_len = size - CRYPT15_SEAL_SIZE
+        digest = md5(usedforsecurity=False)
+        with open(path_or_bytes, "rb") as handle:
+            # range() rather than a `while remaining` loop: a file that
+            # shrinks mid-read then reports a mismatch instead of spinning.
+            for offset in range(0, sealed_len, chunk_size):
+                digest.update(handle.read(min(chunk_size, sealed_len - offset)))
+            stored = handle.read(CRYPT15_SEAL_SIZE)
+        computed = digest.digest()
+    # The app compares the two as lowercase hex strings; comparing the raw
+    # digests is the same test without a case-sensitivity trap.
+    return computed == stored, computed.hex(), stored.hex()
+
+
 def _pkcs7_unpad(data: bytes) -> bytes:
     """Strip PKCS#7 padding; raise ValueError when the padding is invalid."""
     if not data or len(data) % 16:
@@ -485,33 +630,50 @@ class Decryptor:
         *,
         trailer: Optional[bytes] = None,
         iv: Optional[bytes] = None,
+        zlib_level: int = ZLIB_LEVEL_DEFAULT,
+        allow_broken_seal: bool = False,
     ) -> bytes:
         """Re-encrypt a plaintext SQLite database as crypt15.
 
-        Key-acceptance recipe (WhatsApp 2.26.42+).  It gets the key
-        accepted; it does **not** get a synthetic or merged archive
-        imported -- that build's importer gate accepts the key and then
-        never finishes the import (see the module docstring):
+        The output is **sealed**: its final 16 bytes are
+        ``md5(every preceding byte)``, which is the comparison WhatsApp
+        2.26.42's importer makes before it decrypts anything (module
+        docstring).  Two earlier behaviours are gone by measurement -- a
+        16-zero-byte default, and a docstring telling callers to copy the
+        source file's bytes into the slot.  Both produced files that
+        failed that comparison, so the importer gate closed and no
+        progress was ever reported.
 
-        1. zlib **level 1** compression (stream starts with ``78 01``);
-        2. the original file's 16-byte trailer after the GCM tag is
-           preserved -- pass it via *trailer*;
-        3. the header protobuf is copied byte-identical from the source
-           when *reference_header* is given (only the IV slot changes,
-           located from that header's own length varint); otherwise a
-           template header modelled on a real
-           2.26.37.73 backup is generated.
+        What it still does not do: a verifying seal makes the container
+        well-formed, not the archive importable.  Nothing here measures a
+        merged archive as importable; that remains an unsolved research
+        problem (module docstring).
+
+        The header protobuf is copied byte-identical from the source when
+        *reference_header* is given -- only the IV slot changes, located
+        from that header's own length varint -- otherwise a template
+        header is generated.
 
         Args:
             plaintext_db: the raw SQLite database bytes.
             e2e_key_hex: 64-hex-char E2E password.
             reference_header: header bytes of the original crypt15
                 (including the length varint).
-            trailer: the original file's final 16 bytes.  Defaults to
-                ``\\x00 * 16``, which only older WhatsApp builds take;
-                2.26.42+ rejects the key without the original trailer.
+            trailer: **escape hatch, normally omitted.** Forces the final
+                16 bytes to a literal value.  Omit it and the correct
+                seal is computed.  A forced value that is not the real
+                seal is refused unless *allow_broken_seal* is set, which
+                is what makes an all-zero or copied-from-elsewhere seal
+                impossible to write by accident.
             iv: explicit 16-byte IV (mainly for tests); fresh random
                 bytes by default.
+            zlib_level: compression level, passed to :mod:`zlib`.  A
+                preference, not a conformance rule: any level inflates
+                (see the module docstring).
+            allow_broken_seal: permit a *trailer* that is not this file's
+                seal, to build a negative-test file the importer is meant
+                to reject.  Meaningless without *trailer*, and refused
+                there rather than silently ignored.
 
         Returns:
             The complete crypt15 file as bytes.
@@ -523,16 +685,42 @@ class Decryptor:
             iv = os.urandom(16)
         elif len(iv) != 16:
             raise ValueError("IV must be 16 bytes")
+        # ``isinstance(True, int)`` is True and ``True == 1``, so a bare
+        # range check would silently accept ``zlib_level=True`` as level 1
+        # and ``False`` as level 0.  A bool is never a deliberate
+        # compression level, and a float or str is a caller bug that should
+        # name itself rather than surface as a TypeError from the range
+        # comparison.
+        if isinstance(zlib_level, bool) or not isinstance(zlib_level, int):
+            raise ValueError(
+                "zlib_level must be an int between %d and %d, got %r"
+                % (ZLIB_LEVEL_MIN, ZLIB_LEVEL_MAX, zlib_level)
+            )
+        if not ZLIB_LEVEL_MIN <= zlib_level <= ZLIB_LEVEL_MAX:
+            raise ValueError(
+                "zlib_level must be between %d and %d, got %r"
+                % (ZLIB_LEVEL_MIN, ZLIB_LEVEL_MAX, zlib_level)
+            )
+        # Both seal checks that can be made before paying for encryption are
+        # made here; the value comparison needs the tag and waits below.
+        if trailer is None:
+            if allow_broken_seal:
+                raise ValueError(
+                    "allow_broken_seal=True is meaningless without trailer=: "
+                    "the default seal is computed from the file itself and is "
+                    "never broken"
+                )
+        elif len(trailer) != CRYPT15_TRAILER_SIZE:
+            raise ValueError("trailer must be %d bytes" % CRYPT15_TRAILER_SIZE)
 
-        # Recipe step 1: zlib level 1 (magic 78 01).
-        compressed = zlib.compress(plaintext_db, ZLIB_LEVEL_ACCEPTED)
+        compressed = zlib.compress(plaintext_db, zlib_level)
 
-        # Recipe step 3: byte-identical header, IV slot patched.  The slot is
-        # located the same way ``decrypt_crypt15`` locates it -- after the
-        # length varint plus the 6-byte prefix -- so a header with a 1-byte
-        # varint is patched at [7:23] rather than at a hardcoded [8:24].
-        # Writing a file this module could not read back would be worse than
-        # refusing, hence the two checks.
+        # Byte-identical header, IV slot patched.  The slot is located the
+        # same way ``decrypt_crypt15`` locates it -- after the length varint
+        # plus the 6-byte prefix -- so a header with a 1-byte varint is
+        # patched at [7:23] rather than at a hardcoded [8:24].  Writing a file
+        # this module could not read back would be worse than refusing, hence
+        # the two checks.
         if reference_header is not None:
             try:
                 _ref_len, ref_varint_size = _read_varint(reference_header, 0)
@@ -561,15 +749,24 @@ class Decryptor:
             content = _CRYPT15_HEADER_PREFIX + iv + _CRYPT15_HEADER_SUFFIX
             header = _encode_varint(len(content)) + content
 
-        # Recipe step 2: preserve the 16-byte trailer after the GCM tag.
-        if trailer is None:
-            trailer = b"\x00" * CRYPT15_TRAILER_SIZE
-        elif len(trailer) != CRYPT15_TRAILER_SIZE:
-            raise ValueError("trailer must be %d bytes" % CRYPT15_TRAILER_SIZE)
-
         main_key = _derive_main_enc_key(key_stream)
         cipher = AES.new(main_key, AES.MODE_GCM, iv, mac_len=CRYPT15_TAG_SIZE)
         ciphertext, tag = cipher.encrypt_and_digest(compressed)
+
+        # The seal can only be computed now: it covers the tag as well, i.e.
+        # literally every byte of the file except the seal itself.
+        seal = compute_seal(header, ciphertext, tag)
+        if trailer is None:
+            trailer = seal
+        elif trailer != seal and not allow_broken_seal:
+            raise ValueError(
+                "trailer=%s is not this file's seal. The final 16 bytes must "
+                "be md5(every preceding byte) -- here %s -- or WhatsApp's "
+                "importer stops before it decrypts anything. Omit the trailer "
+                "argument to have it computed; pass allow_broken_seal=True "
+                "only to build a file the importer is meant to reject."
+                % (bytes(trailer).hex(), seal.hex())
+            )
         return header + ciphertext + tag + trailer
 
     # -- crypt14 -------------------------------------------------------------

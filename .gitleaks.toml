@@ -113,6 +113,17 @@ tags = ["whatsapp", "fixture", "pii"]
     # Same two frozen KAT digests as rule 1 -- see the note there.
     '''(?i)^dd4726d4300d189536239e79246358eb75ee702dff6aa272c0b57d884cfd9559$''',
     '''(?i)^9ecdfccb73a7479bf1a46102795bf00dbd709f26247e375bd0ae7586e8e1a17d$''',
+    # RFC 1321 (MD5) published test vectors -- md5(""), md5("abc") and
+    # md5("message digest") -- used as known-answer vectors for
+    # compute_seal() in tests/test_decryptor_seal.py. These are public
+    # constants printed in the RFC itself and frozen by definition, so the
+    # "use a patterned value" route cannot apply. Exact values only.
+    '''(?i)^d41d8cd98f00b204e9800998ecf8427e$''',
+    '''(?i)^900150983cd24fb0d6963f7d28e17f72$''',
+    '''(?i)^f96b697d7cb7938d525a2f31aaf161d0$''',
+    # bytes(range(16)).hex(): a sequential, visibly synthetic 16-byte value
+    # used as a deliberately WRONG seal in tests/test_cli_paths.py.
+    '''(?i)^000102030405060708090a0b0c0d0e0f$''',
   ]
 
 # ---------------------------------------------------------------------------
@@ -202,4 +213,19 @@ paths = [
   '''\.(?:db|crypt12|crypt14|crypt15)$''',
   # This config documents the shapes it hunts for; it holds no secrets.
   '''^\.gitleaks\.toml$''',
+]
+
+# ---------------------------------------------------------------------------
+# Keyword argument misread as a secret by the built-in generic-api-key rule.
+# That rule accepts "," as an assignment operator, so a call such as
+#   encrypt_crypt15(PAYLOAD, SEAL_TEST_KEY_HEX, allow_broken_seal=True)
+# reads as KEY = "allow_broken_seal=True". It is a keyword argument, not a
+# credential. Scoped to that one rule and to the EXACT secret value only.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "Keyword argument allow_broken_seal=<bool> misread by generic-api-key"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  '''^allow_broken_seal=(?:True|False)$''',
 ]

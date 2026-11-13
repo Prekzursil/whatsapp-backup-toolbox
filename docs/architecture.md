@@ -10,8 +10,8 @@ importantly — **exactly what the two guarantees do and do not prove**.
 | Module | Role | In the coverage gate? |
 |---|---|---|
 | `Utility/acquisition.py` | Get archives off devices: ADB (Android), iTunes/Finder backup (iOS), manual file import. Pure stdlib (`subprocess`, `sqlite3`, `plistlib`) | **Yes** |
-| `Utility/decryptor.py` | crypt14 / crypt15 detection, decryption, and crypt15 re-encryption. Uses `pycryptodomex` | **Yes** |
-| `Utility/reconciler.py` | Merge N `msgstore.db` archives into one canonical store; the zero-loss proof; the gap report. Pure `sqlite3` | **Yes** |
+| `Utility/decryptor.py` | crypt14 / crypt15 detection, decryption, and crypt15 re-encryption — including the keyless 16-byte container seal (`compute_seal` / `verify_seal`) that WhatsApp's own importer enforces, see [restore-reality.md §3a](restore-reality.md). Uses `pycryptodomex` | **Yes** |
+| `Utility/reconciler.py` | Merge N `msgstore.db` archives into one canonical store; the zero-loss proof; the gap report; and the opt-in payload pre-flight / repair (`preflight()`, `repair()`, see [restore-reality.md §5a](restore-reality.md)) that no command calls for you. Pure `sqlite3` | **Yes** |
 | `Utility/Utils.py` | Small helpers (emoji font markup, path quoting) | **Yes** |
 | `Utility/observer.py` | Observer base class for the GUI's MVC wiring | **Yes** |
 | `wv.py` | The CLI. Wires the three modules above behind `acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `view` | **Yes** |
@@ -156,6 +156,14 @@ Read this list before quoting a `PASS` as evidence of anything broader.
    record or prove which source a given target row came from.
 7. **The reverse direction.** Containment is one-way by design: the target is
    meant to be a superset. The proof says nothing about target rows no source has.
+8. **Payload well-formedness.** A `PASS` says nothing about whether the merged
+   store looks like one WhatsApp wrote. Measured on 2026-11-06, merged stores
+   that pass carry duplicate `jid.raw_string` rows, `message_media` rows on
+   message types that never carry media, and a receipt state that occurs zero
+   times in 603,486 native rows — all invisible to this proof, and the
+   duplicate-`jid` one is the defect WhatsApp's importer swallows silently.
+   Classes, queries and the native baselines:
+   [restore-reality.md §5a](restore-reality.md).
 
 ---
 
@@ -262,13 +270,21 @@ What the suite does and does not exercise:
   **outside** the coverage gate and their coverage percentage is `NOT-CHECKED`
   here — it was not measured by this documentation pass.
 - Decryption is tested for round-trip correctness (encrypt → decrypt → identical
-  bytes) and against the byte-level requirements of the crypt15 acceptance recipe.
-- Coverage is **not** 100%. Run the command above for the current measured
-  figure; see the README for what the number means and what it does not.
+  bytes) and for the crypt15 container's byte-level layout. **A round-trip test
+  is weaker than it looks:** this exact test passed for nine restore attempts
+  while the writer emitted a malformed 16-byte seal, because the reader skips
+  that field — so the suite could not see the one defect that mattered
+  ([restore-reality.md §3a](restore-reality.md)). Container-level claims are now
+  checked against WhatsApp's own output, not only against this repository's
+  reader.
+- The gated surface is held at **100% line and branch** by
+  `[tool.coverage.report] fail_under = 100`. Run the command above for the
+  current figure rather than trusting a number written here; see the README for
+  what that number means and what it does not.
 
 **Coverage proves a line ran. It does not prove the result was correct.** The
-proof-scope limits in §4 and §5 are exactly the kind of thing no coverage number
-can see.
+proof-scope limits in §4 and §5 — and the seal defect above, which sat behind a
+green suite — are exactly the kind of thing no coverage number can see.
 
 ---
 

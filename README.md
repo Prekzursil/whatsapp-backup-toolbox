@@ -26,7 +26,9 @@ This section is deliberately first, because this project is easy to overstate.
 | View a plaintext or encrypted store in the GUI | Works | Manual use. The Kivy UI itself has **no automated tests**; its archive-opening logic was extracted into a Kivy-free module that does have headless tests |
 | Pull from an Android phone over ADB | **Unverified against a real device in CI** | Tested against fakes/mocks only — no phone is touched by the test suite |
 | Extract from an iOS / iTunes backup | **Unverified against a real device in CI** | Tested against synthetic manifests only |
-| **Push a merged archive back onto a phone** | **Does not work. Open problem.** | The key is accepted; WhatsApp 2.26.42's importer then silently loops forever. Read [docs/restore-reality.md](docs/restore-reality.md) before you plan anything around this |
+| Write a **well-formed** crypt15 container | Works | `encrypt_crypt15()` seals the file as WhatsApp does (final 16 bytes = `md5` of all preceding bytes); `verify_seal()` checks any file keylessly. Measured 2026-11-06: 11/11 app-written backups verify, 0/12 containers this project wrote **before** that date do |
+| Pre-flight a merged payload for defects WhatsApp swallows silently | Works as a **library call**, not a command | `Reconciler.preflight()` → `blocker` / `defect` / `not-checked` findings, with opt-in `Reconciler.repair()`. **Nothing runs it for you**: no CLI subcommand, and `reconcile` does not call it. It is deliberately silent on states a phone-written store also has — see [docs/restore-reality.md §5a](docs/restore-reality.md) |
+| **Push a merged archive back onto a phone** | **Has never worked. Open problem.** | Nine attempts: key accepted, then WhatsApp 2.26.42's importer stalls with no progress percentage, forever. Root cause now measured — a 16-byte integrity seal our encryptor filled with zeros, behind an `if` with no `else` in the app's own code. The fix is **untested on a device**; no restore has succeeded. Read [docs/restore-reality.md](docs/restore-reality.md) before you plan anything around this |
 
 **Coverage is measured, not asserted.** See [Tests and coverage](#tests-and-coverage)
 for the exact command — run it for the current figure rather than trusting a
@@ -211,7 +213,58 @@ python wv.py gaps Reconciled-store.db live-phone.db
 Prints one line per diverging chat with counts for *only on phone* / *only in
 archive* and the cause.
 
-### 6. View
+### 6. Check whether a payload is restorable (read-only)
+
+```bash
+python wv.py preflight Reconciled-store.db
+# exit 0 = every blocker check RAN and found nothing
+# exit 1 = a blocker is present, or could not be measured
+```
+
+Checks the invariants WhatsApp's own importer enforces. A blocker does **not**
+fail loudly on restore — the app catches the `SQLiteConstraintException` per
+index and only logs it, leaving a silently de-indexed database. Each finding
+names the exact `repair` flag that fixes it, and a check whose inputs are
+missing reports `NOT-CHECKED` rather than `0`.
+
+The payload is opened through a `?mode=ro` URI, so inspecting it cannot change
+it. That matters: the ordinary `Reconciler` constructor adds four merge indexes,
+which moves the file's bytes — and therefore the md5 seal of any container built
+from it. Measured on a 726,773,760-byte archive: `preflight` left its sha256,
+size and mtime identical while reporting 48 duplicate `raw_string` groups and 10
+duplicate `jid_key_new_index` 5-tuples.
+
+### 7. Repair a payload (opt-in, mutates the file)
+
+```bash
+python wv.py repair payload.db --dedupe-jids
+python wv.py repair payload.db --all          # read them first
+```
+
+Every repair is off by default and must be named; `repair` with no flags is a
+usage error that changes nothing. **Copy the file first** — these archives are
+records of last resort. Measured on a copy of that same archive: 48/48 groups
+collapsed, 48 `jid` rows removed, 1,938 referrers re-pointed across 112
+discovered pointer columns, 615,235 `message` rows before and after, and
+afterwards zero pointers at a removed row. The app's own
+`CREATE UNIQUE INDEX jid_raw_string_index` went from `IntegrityError` to
+accepted.
+
+### 8. Check a backup's integrity seal (keyless)
+
+```bash
+python wv.py verify-seal msgstore.db.crypt15 other.crypt15
+# 0 = every file sealed correctly | 1 = a seal is wrong | 2 = a file is unreadable
+```
+
+The final 16 bytes of a WhatsApp backup are `md5(every preceding byte)`. The
+importer hex-compares that digest **before it decrypts anything**, and its `if`
+has no `else` — so a wrong seal means no progress indicator ever appears. No key
+is needed to check it, worst verdict wins across a batch, and the historical
+all-zero seal this project's own encryptors used to write is named as
+`ZERO-SEAL` rather than a generic mismatch.
+
+### 9. View
 
 ```bash
 python wv.py view Reconciled-store.db
@@ -285,9 +338,19 @@ most, because no software can fix them:
   certain WhatsApp media as excluded from backup; those files were never written
   to any iTunes or iCloud backup and cannot be extracted from one.
 
+A third limit is about the *merged data* rather than about restore: a merged
+store can carry defects WhatsApp's own importer swallows silently — duplicate
+`jid.raw_string` rows make its `CREATE UNIQUE INDEX` fail, which the importer
+catches and logs, leaving a **silently de-indexed** database rather than an
+error. `Reconciler.preflight()` detects these, but you have to call it: no
+command runs it. The defect classes with their native baselines, the queries, and
+— just as important — the **do-not-fix list** of states that are native-normal
+are in [docs/restore-reality.md §5a](docs/restore-reality.md).
+
 See also **[docs/restore-reality.md](docs/restore-reality.md)**: pushing a merged
-archive back onto a phone **does not work**, and this project does not pretend
-otherwise.
+archive back onto a phone **has never been made to work**. The reason is now
+measured rather than mysterious, but a measured cause is not a demonstrated fix,
+and this project does not pretend otherwise.
 
 ---
 
@@ -296,7 +359,7 @@ otherwise.
 | Document | What it covers |
 |---|---|
 | [docs/decryption.md](docs/decryption.md) | Step-by-step: getting a decryptable backup and its key (crypt12/14/15), where Android stores local backups, what the 64-digit E2E key is, and every failure mode with its real cause |
-| [docs/restore-reality.md](docs/restore-reality.md) | The honest state of pushing an archive **back** to a phone. Read before assuming restore works |
+| [docs/restore-reality.md](docs/restore-reality.md) | The honest state of pushing an archive **back** to a phone: the measured container seal and the importer gate that enforces it, the settled hypothesis table, the payload defects an importer swallows silently, and the do-not-fix list. Read before assuming restore works |
 | [docs/architecture.md](docs/architecture.md) | Module map, data flow, and precisely what the zero-loss proof and gap report do and do not prove |
 | [docs/limitations.md](docs/limitations.md) | Residuals, unrecoverable data, unverified claims, known defects |
 | `docs/program/` | Internal program records (plan, decision log, gate verdicts). Historical; not stranger-facing |

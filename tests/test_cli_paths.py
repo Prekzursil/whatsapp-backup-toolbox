@@ -31,6 +31,7 @@ Run:
     python -I -X utf8 -m pytest tests/test_cli_paths.py -v --tb=short
 """
 
+import contextlib
 import hashlib
 import hmac
 import importlib.util
@@ -46,9 +47,11 @@ import pytest
 from Cryptodome.Cipher import AES
 
 import wv
+from dataclasses import fields
+
 from Utility import acquisition
 from Utility.acquisition import AcquisitionError
-from Utility.reconciler import Reconciler
+from Utility.reconciler import Reconciler, RepairOptions
 
 # ---------------------------------------------------------------------------
 # Synthetic fixtures (no real keys, no real archives)
@@ -866,9 +869,55 @@ class TestStoreCommandSuccessOutput:
         rc = wv.main(["verify", str(target), str(src_a), str(src_b)])
         captured = capsys.readouterr()
         assert rc == 0
-        assert captured.out.strip() == (
-            "PASS: every non-orphan source message exists in the target")
+        # The PASS line, and then the line that stops PASS being over-read:
+        # verify_zero_loss is a SUBSET test, so it answers "was anything
+        # LOST" and stays True on a target holding surplus copies.
+        assert captured.out.splitlines() == [
+            "PASS: every non-orphan source message exists in the target",
+            "note: this proves nothing was LOST, never that nothing was "
+            "DUPLICATED -- surplus (jid, key_id) rows in the target: 0",
+        ]
         assert captured.err == ""
+
+
+class TestVerifySurplusNote:
+    def test_verify_reports_the_REAL_surplus_count_not_a_constant(
+            self, tmp_path, capsys):
+        """A clean target reports 0, so 0 alone proves nothing.
+
+        This is the identity-vacuity shape: with only the clean-target
+        assertion, hardwiring the surplus to ``0`` passed the whole suite.
+        Here the target genuinely holds a surplus ``(jid, key_id)`` pair, so
+        the printed number has to be computed.
+
+        It matters because ``verify_zero_loss`` is a SUBSET test: it answers
+        "was anything LOST" and stays True on a target holding duplicate
+        copies of every message. Without this line a PASS reads as a proof
+        of something it never checked.
+        """
+        src = make_msgstore(tmp_path / "s.db", "synthv@s.whatsapp.net", ["K1"])
+        target = tmp_path / "dupe-target.db"
+        assert wv.main(["reconcile", str(target), str(src)]) == 0
+        capsys.readouterr()
+
+        # a second message row carrying the SAME (raw_string, key_id) pair
+        conn = sqlite3.connect(str(target))
+        conn.execute(
+            "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+            "timestamp, text_data, sort_id) "
+            "SELECT 9001, chat_row_id, from_me, key_id, timestamp, "
+            "text_data, 9001 FROM message WHERE key_id = 'K1'")
+        conn.commit()
+        conn.close()
+
+        rc = wv.main(["verify", str(target), str(src)])
+        out = capsys.readouterr().out
+        # nothing was LOST, so verify still PASSES ...
+        assert rc == 0
+        assert "PASS:" in out
+        # ... and the note is what makes the duplication visible
+        assert "surplus (jid, key_id) rows in the target: 1" in out
+        assert ": 0" not in out.split("surplus (jid, key_id) rows")[1]
 
 
 class TestGapsAndVerifyReporting:
@@ -1236,3 +1285,478 @@ def test_the_adb_fake_allows_only_read_only_verbs():
     assert "msgstore.db.crypt15" in listed.stdout
     # An unknown directory is a clean non-zero, never an exception.
     assert adb(["adb", "-s", "S1", "shell", "ls", "-1", "/nope"]).returncode
+
+
+# ---------------------------------------------------------------------------
+# preflight / repair / verify-seal -- the three surfaces the restorability
+# work had no CLI for, so an operator could not reach any of it.
+# ---------------------------------------------------------------------------
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(str(path), "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _dup_store(path):
+    """A msgstore carrying one duplicate ``jid.raw_string`` group.
+
+    The duplicate is the restore-BLOCKING state: WhatsApp's own
+    ``CREATE UNIQUE INDEX ... ON jid (raw_string)`` fails on it, the
+    exception is caught per index and only logged, and the restored
+    database is left silently de-indexed.
+    """
+    make_msgstore(path, "synthdup@s.whatsapp.net", ["K1"])
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        "INSERT INTO jid (_id, user, server, raw_string) "
+        "VALUES (2, 'synthdup', 's.whatsapp.net', 'synthdup@s.whatsapp.net')"
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+class TestPreflightCommand:
+    def test_preflight_on_a_clean_store_exits_0_and_says_restorable(
+            self, tmp_path, capsys):
+        store = make_msgstore(tmp_path / "clean.db")
+        rc = wv.main(["preflight", str(store)])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "restorable: every blocker check RAN and found nothing" in out
+        # every check is listed with its measured count, zeros included
+        assert "jid_raw_string_duplicates" in out
+        assert "jid_key_duplicates" in out
+
+    def test_preflight_on_a_duplicate_store_exits_1_and_names_the_repair(
+            self, tmp_path, capsys):
+        store = _dup_store(tmp_path / "dup.db")
+        rc = wv.main(["preflight", str(store)])
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "BLOCKER: jid_raw_string_duplicates (1)" in out
+        assert "NOT restorable" in out
+        assert "de-indexes" in out
+        # the advertised fix is a real, runnable command line
+        assert "repair: wv.py repair %s --dedupe-jids" % store in out
+
+    def test_preflight_does_not_write_one_byte_to_the_payload(
+            self, tmp_path, capsys):
+        """The whole reason ``preflight`` opens read-only.
+
+        The default Reconciler constructor adds four merge indexes, so an
+        earlier wiring of this command rewrote whatever it was pointed at --
+        including, had anyone run it there, the archive-of-record whose
+        plaintext md5 a crypt15 seal covers.
+        """
+        store = _dup_store(tmp_path / "ro.db")
+        before, before_size = _sha256(store), os.path.getsize(store)
+
+        assert wv.main(["preflight", str(store)]) == 1
+        capsys.readouterr()
+
+        assert _sha256(store) == before
+        assert os.path.getsize(store) == before_size
+        # closing(): on Windows a leaked sqlite handle keeps a lock on the
+        # tmp_path file, which makes pytest's own tmp_path teardown flaky.
+        with contextlib.closing(sqlite3.connect(str(store))) as probe:
+            indexes = probe.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                "AND name LIKE 'idx_%'").fetchone()[0]
+        assert indexes == 0
+
+    def test_preflight_on_a_corrupt_file_is_a_named_error_not_a_traceback(
+            self, tmp_path, capsys):
+        bad = make_corrupt_db(tmp_path / "bad.db")
+        rc = wv.main(["preflight", str(bad)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "cannot open target" in captured.err
+        assert "Traceback" not in captured.err
+
+    def test_preflight_on_a_missing_file_does_not_create_one(
+            self, tmp_path, capsys):
+        missing = tmp_path / "nope" / "absent.db"
+        rc = wv.main(["preflight", str(missing)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "cannot open target" in captured.err
+        assert not missing.exists()
+        assert not missing.parent.exists()
+
+
+class TestRepairCommand:
+    def test_repair_with_no_flags_is_a_usage_error_and_changes_nothing(
+            self, tmp_path, capsys):
+        store = _dup_store(tmp_path / "untouched.db")
+        before = _sha256(store)
+        rc = wv.main(["repair", str(store)])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "name at least one repair" in captured.err
+        assert "nothing was changed" in captured.err
+        assert _sha256(store) == before
+
+    def test_repair_dedupe_jids_clears_the_blocker_and_preflight_agrees(
+            self, tmp_path, capsys):
+        store = _dup_store(tmp_path / "fixme.db")
+        assert wv.main(["preflight", str(store)]) == 1
+        capsys.readouterr()
+
+        rc = wv.main(["repair", str(store), "--dedupe-jids"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "applied: dedupe_jids" in out
+        assert "1/1 group(s) collapsed" in out
+        assert "1 jid row(s) removed" in out
+
+        # the app's own DDL is the gate, so run it
+        con = sqlite3.connect(str(store))
+        try:
+            con.execute(
+                "CREATE UNIQUE INDEX jid_raw_string_index ON jid (raw_string)")
+        finally:
+            con.rollback()
+            con.close()
+
+        assert wv.main(["preflight", str(store)]) == 0
+        assert "restorable" in capsys.readouterr().out
+
+    def test_repair_all_runs_every_repair_and_reports_each_counter(
+            self, tmp_path, capsys):
+        store = _dup_store(tmp_path / "all.db")
+        rc = wv.main(["repair", str(store), "--all"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        for label in ("media rows dropped", "inbound statuses normalised",
+                      "jid rows pruned", "receipt timestamps backfilled",
+                      "media cells backfilled", "sort_ids renumbered"):
+            assert label in out
+
+    def test_every_repair_option_has_a_cli_flag(self):
+        """A repair with no flag is unreachable from the command line."""
+        parser = wv.build_parser()
+        actions = {
+            a.dest
+            for a in parser._subparsers._group_actions[0]
+            .choices["repair"]._actions
+        }
+        for field in fields(RepairOptions):
+            assert field.name in actions, field.name
+
+
+class TestVerifySealCommand:
+    """The keyless gate WhatsApp's own importer applies before decrypting."""
+
+    def _sealed(self, path, body=b"synthetic-body-bytes" * 8):
+        seal = hashlib.md5(body, usedforsecurity=False).digest()
+        path.write_bytes(body + seal)
+        return path
+
+    def test_a_correctly_sealed_file_exits_0(self, tmp_path, capsys):
+        good = self._sealed(tmp_path / "good.crypt15")
+        rc = wv.main(["verify-seal", str(good)])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert out.startswith("SEAL-OK")
+        # the printed digest is the real md5 of everything before the seal
+        body = good.read_bytes()[:-16]
+        assert hashlib.md5(body, usedforsecurity=False).hexdigest() in out
+
+    def test_an_all_zero_seal_exits_1_and_is_named_as_such(
+            self, tmp_path, capsys):
+        """The historical defect: this project's encryptors wrote 16 zeros."""
+        body = b"synthetic-body-bytes" * 8
+        bad = tmp_path / "zero.crypt15"
+        bad.write_bytes(body + bytes(16))
+        rc = wv.main(["verify-seal", str(bad)])
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "ZERO-SEAL" in out
+        assert hashlib.md5(body, usedforsecurity=False).hexdigest() in out
+
+    def test_a_wrong_nonzero_seal_exits_1_as_a_mismatch(
+            self, tmp_path, capsys):
+        """The other half of the defect: a seal copied from a donor file."""
+        body = b"synthetic-body-bytes" * 8
+        bad = tmp_path / "donor.crypt15"
+        bad.write_bytes(body + bytes(range(16)))
+        rc = wv.main(["verify-seal", str(bad)])
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "MISMATCH" in out
+        assert "ZERO-SEAL" not in out
+        assert "stored=000102030405060708090a0b0c0d0e0f" in out
+
+    def test_a_one_byte_body_edit_after_sealing_is_caught(
+            self, tmp_path, capsys):
+        good = self._sealed(tmp_path / "edited.crypt15")
+        raw = bytearray(good.read_bytes())
+        raw[0] ^= 0x01
+        good.write_bytes(bytes(raw))
+        assert wv.main(["verify-seal", str(good)]) == 1
+        assert "MISMATCH" in capsys.readouterr().out
+
+    def test_a_file_too_short_to_hold_a_seal_exits_2(self, tmp_path, capsys):
+        short = tmp_path / "short.crypt15"
+        short.write_bytes(b"12345")
+        rc = wv.main(["verify-seal", str(short)])
+        out = capsys.readouterr().out
+        assert rc == 2
+        assert "ERROR" in out
+        assert "at least 16 bytes" in out
+
+    def test_a_missing_file_exits_2(self, tmp_path, capsys):
+        rc = wv.main(["verify-seal", str(tmp_path / "absent.crypt15")])
+        assert rc == 2
+        assert "ERROR" in capsys.readouterr().out
+
+    def test_worst_verdict_wins_across_a_batch(self, tmp_path, capsys):
+        """One bad file blocks the batch -- it cannot be lost in a list."""
+        good = self._sealed(tmp_path / "ok.crypt15")
+        bad = tmp_path / "bad.crypt15"
+        bad.write_bytes(b"x" * 40 + bytes(16))
+
+        assert wv.main(["verify-seal", str(good)]) == 0
+        capsys.readouterr()
+        assert wv.main(["verify-seal", str(good), str(bad)]) == 1
+        out = capsys.readouterr().out
+        assert "SEAL-OK" in out and "ZERO-SEAL" in out
+        # an unreadable file outranks a merely wrong one
+        assert wv.main(
+            ["verify-seal", str(bad), str(tmp_path / "absent")]) == 2
+
+    def test_verify_seal_never_writes_to_the_files_it_checks(
+            self, tmp_path, capsys):
+        good = self._sealed(tmp_path / "ro.crypt15")
+        before, mtime = _sha256(good), os.path.getmtime(good)
+        assert wv.main(["verify-seal", str(good)]) == 0
+        capsys.readouterr()
+        assert _sha256(good) == before
+        assert os.path.getmtime(good) == mtime
+
+
+#: A store that passes ``_validate_target_schema`` while lacking the columns
+#: most checks and repairs read. Reaches the NOT-CHECKED reporting paths,
+#: which is the half of the contract a happy-path store never exercises.
+MINIMAL_SCHEMA = """
+CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
+CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER);
+CREATE TABLE message (
+    _id INTEGER PRIMARY KEY, chat_row_id INTEGER, key_id TEXT);
+CREATE TABLE message_media (message_row_id INTEGER PRIMARY KEY);
+"""
+
+
+class TestPreflightNotCheckedReporting:
+    def test_a_not_checked_blocker_is_printed_and_exits_1(
+            self, tmp_path, capsys):
+        """``NOT-CHECKED`` is never folded into a pass.
+
+        A blocker check that could not RUN is not a blocker check that
+        PASSED, and the command has to say which it was.
+        """
+        store = tmp_path / "minimal.db"
+        conn = sqlite3.connect(str(store))
+        conn.executescript(MINIMAL_SCHEMA)
+        conn.commit()
+        conn.close()
+
+        rc = wv.main(["preflight", str(store)])
+        out = capsys.readouterr().out
+        assert rc == 1
+        # the count column says NOT-CHECKED rather than 0
+        assert re.search(r"jid_key_duplicates\s+NOT-CHECKED", out)
+        # and it is called out again as a blocker that could not be measured
+        assert "NOT-CHECKED: jid_key_duplicates" in out
+        assert "not checked: target lacks" in out
+        assert "NOT restorable" in out
+        # a NOT-CHECKED finding is NOT printed as if it were a real finding
+        assert "DEFECT: message_media_impossible" not in out
+        assert "NOT-CHECKED: message_media_impossible" not in out
+
+    def test_a_blocker_with_no_automatic_repair_prints_no_repair_line(
+            self, tmp_path, capsys):
+        """Two different states of one loop: finding with and without a fix.
+
+        ``jid_key_duplicates`` deliberately offers none -- merging two rows
+        the app considers different contacts is not a silent decision -- so
+        the command must not print a ``repair:`` line it cannot honour.
+        """
+        store = make_msgstore(tmp_path / "keydup.db")
+        conn = sqlite3.connect(str(store))
+        # Two jid rows sharing one (user, server, agent, device, type)
+        # 5-tuple while carrying DISTINCT raw_strings: the app's
+        # jid_raw_string_index accepts this file and jid_key_new_index
+        # rejects it.
+        conn.execute(
+            "UPDATE jid SET user = 'synthu', server = 's.whatsapp.net', "
+            "agent = 0, type = 0, device = 0, "
+            "raw_string = 'syntha@s.whatsapp.net' WHERE _id = 1")
+        conn.execute(
+            "INSERT INTO jid (_id, user, server, agent, type, raw_string, "
+            "device) VALUES (2, 'synthu', 's.whatsapp.net', 0, 0, "
+            "'synthb@s.whatsapp.net', 0)")
+        conn.commit()
+        conn.close()
+
+        rc = wv.main(["preflight", str(store)])
+        out = capsys.readouterr().out
+        assert rc == 1
+        lines = out.splitlines()
+        header = "BLOCKER: jid_key_duplicates (1)"
+        assert header in lines
+        index = lines.index(header)
+        assert "jid_key_new_index" in lines[index + 1]
+        # the line after this finding's detail is NOT a repair line ...
+        assert not lines[index + 2].lstrip().startswith("repair:"), lines[
+            index + 2
+        ]
+        assert "--jid-key-duplicates" not in out
+        # ... while a finding that DOES have a fix still advertises it, so
+        # this is the two states of one branch, not a blanket absence.
+        defect = "DEFECT: message_receipt_server_timestamp_null (1)"
+        assert defect in lines
+        other = lines.index(defect)
+        assert lines[other + 2].lstrip() == (
+            "repair: wv.py repair %s --backfill-receipt-server-timestamp"
+            % store
+        )
+
+
+class TestRepairReportingBranches:
+    def test_a_repair_whose_inputs_are_absent_is_reported_not_skipped(
+            self, tmp_path, capsys):
+        """Silence here would read as "it ran and found nothing to do"."""
+        store = tmp_path / "minimal.db"
+        conn = sqlite3.connect(str(store))
+        conn.executescript(MINIMAL_SCHEMA)
+        conn.commit()
+        conn.close()
+
+        rc = wv.main(["repair", str(store), "--drop-impossible-media"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "applied: (none)" in out
+        assert "not applicable: drop_impossible_media (target lacks " in out
+
+    def test_a_repair_without_dedupe_prints_no_dedup_block(
+            self, tmp_path, capsys):
+        """The ``jid_dedup is None`` arm -- most repairs do not touch jids."""
+        store = make_msgstore(tmp_path / "nodedup.db")
+        rc = wv.main(["repair", str(store), "--normalise-inbound-status"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "applied: normalise_inbound_status" in out
+        assert "jid de-duplication" not in out
+        assert "inbound statuses normalised: 0" in out
+
+    def test_the_dedup_block_lists_every_repointed_column(
+            self, tmp_path, capsys):
+        """The per-column breakdown is the proof a fix was not "naive".
+
+        A de-duplication that only deleted jid rows would show 0 referrers;
+        the campaign's measured failure was exactly that.
+        """
+        store = make_msgstore(tmp_path / "refs.db", "synthdup@s.whatsapp.net")
+        conn = sqlite3.connect(str(store))
+        conn.execute(
+            "INSERT INTO jid (_id, user, server, agent, type, raw_string, "
+            "device) VALUES (2, 'synthdup', 's.whatsapp.net', 0, 0, "
+            "'synthdup@s.whatsapp.net', 0)")
+        # a message whose sender is the SURPLUS row, so it must be repointed
+        conn.execute(
+            "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+            "sender_jid_row_id, timestamp, sort_id) "
+            "VALUES (9, 1, 0, 'K9', 2, 1700000009, 9)")
+        conn.commit()
+        conn.close()
+
+        rc = wv.main(["repair", str(store), "--dedupe-jids"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "1 referrer(s) updated across" in out
+        assert "message.sender_jid_row_id: 1" in out
+        assert "skipped: sentinel=0 unique-collision=0 blank=0" in out
+        # and the pointer really moved, measured from the file
+        with contextlib.closing(sqlite3.connect(str(store))) as probe:
+            rows = probe.execute(
+                "SELECT sender_jid_row_id FROM message "
+                "WHERE _id = 9").fetchall()
+        assert rows == [(1,)]
+
+    def test_media_columns_that_cannot_be_backfilled_are_named(
+            self, tmp_path, capsys):
+        """Half this ask is unsatisfiable, and the command says which half.
+
+        A column is filled only when the store itself proves a single
+        constant for it. One that VARIES has no sentinel to copy, and
+        inventing one would fabricate the owner's data.
+        """
+        store = make_msgstore(tmp_path / "media.db")
+        conn = sqlite3.connect(str(store))
+        for row_id, width in ((1, 10), (2, 20)):
+            conn.execute(
+                "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                "timestamp, message_type, sort_id) "
+                "VALUES (?, 1, 0, ?, ?, 1, ?)",
+                (row_id + 10, "KM%d" % row_id, 1700000100 + row_id, row_id),
+            )
+            conn.execute(
+                "INSERT INTO message_media (message_row_id, chat_row_id, "
+                "file_path, width, is_offloaded) VALUES (?, 1, ?, ?, 0)",
+                (row_id + 10, "/m/%d.jpg" % row_id, width),
+            )
+        # a third media row whose width is NULL: with two distinct non-NULL
+        # widths in the store there is no constant to fill it from.
+        conn.execute(
+            "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+            "timestamp, message_type, sort_id) "
+            "VALUES (13, 1, 0, 'KM3', 1700000103, 1, 3)")
+        conn.execute(
+            "INSERT INTO message_media (message_row_id, chat_row_id, "
+            "file_path, width, is_offloaded) "
+            "VALUES (13, 1, '/m/3.jpg', NULL, NULL)")
+        conn.commit()
+        conn.close()
+
+        rc = wv.main(["repair", str(store), "--backfill-media-sentinels"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "media columns NOT backfilled (no proven value): " in out
+        assert "width" in out.split("no proven value): ")[1]
+        # is_offloaded IS constant (0), so that one was filled
+        assert "media cells backfilled: 1" in out
+        with contextlib.closing(sqlite3.connect(str(store))) as probe:
+            filled = probe.execute(
+                "SELECT width, is_offloaded FROM message_media "
+                "WHERE message_row_id = 13").fetchone()
+        assert filled == (None, 0)
+
+
+class TestVerifySealWorstVerdictOrdering:
+    def test_an_unreadable_file_outranks_a_later_mismatch(
+            self, tmp_path, capsys):
+        """Worst verdict wins regardless of ARGUMENT ORDER.
+
+        The error case is listed first here, so the later mismatch must not
+        downgrade the exit code -- a batch gate that depended on order
+        would report 1 ("a file is wrong") where it should report 2 ("a
+        file could not even be read").
+        """
+        bad = tmp_path / "bad.crypt15"
+        bad.write_bytes(b"x" * 40 + bytes(16))
+        missing = tmp_path / "absent.crypt15"
+
+        rc = wv.main(["verify-seal", str(missing), str(bad)])
+        out = capsys.readouterr().out
+        assert rc == 2
+        assert "ERROR" in out
+        assert "ZERO-SEAL" in out
+        # ... and the reverse order agrees, so neither is order-dependent
+        assert wv.main(["verify-seal", str(bad), str(missing)]) == 2
+        capsys.readouterr()

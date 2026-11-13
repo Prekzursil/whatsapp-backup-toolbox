@@ -39,6 +39,7 @@ from Utility.decryptor import (
     DecryptionFailedError,
     InvalidKeyError,
     _read_varint,
+    verify_seal,
 )
 from tests.fixtures.synthetic_backup import (
     encode_varint,
@@ -250,13 +251,16 @@ def test_crypt15_roundtrip_with_synthetic_key_and_reference_header(tmp_path):
     fixture_path = write_tmp(tmp_path, "fixture.crypt15", fixture)
     assert decryptor.decrypt_crypt15(fixture_path, SYNTHETIC_E2E_KEY_HEX) == SQLITE_DB
 
-    # 2) re-encrypt with the acceptance recipe (level 1 + preserved trailer
-    #    + byte-identical header with only the IV slot changed).
+    # 2) re-encrypt with a byte-identical header (only the IV slot changes)
+    #    and a FORCED tail, so this test stays about the crypto round-trip.
+    #    The forced value is not the file's md5 seal, which is why
+    #    allow_broken_seal has to be named -- see tests/test_decryptor_seal.py.
     re_encrypted = decryptor.encrypt_crypt15(
         SQLITE_DB,
         SYNTHETIC_E2E_KEY_HEX,
         reference_header=SYNTHETIC_CRYPT15_HEADER,
         trailer=SYNTHETIC_CRYPT15_TRAILER,
+        allow_broken_seal=True,
     )
     out_path = write_tmp(tmp_path, "re_encrypted.crypt15", re_encrypted)
 
@@ -268,7 +272,7 @@ def test_crypt15_roundtrip_with_synthetic_key_and_reference_header(tmp_path):
     assert re_encrypted[:8] == SYNTHETIC_CRYPT15_HEADER[:8]          # header copied
     assert re_encrypted[24:header_len] == SYNTHETIC_CRYPT15_HEADER[24:]  # byte-identical past IV
     assert re_encrypted[8:24] != SYNTHETIC_CRYPT15_HEADER[8:24]      # fresh IV
-    assert re_encrypted[-16:] == SYNTHETIC_CRYPT15_TRAILER           # trailer preserved
+    assert re_encrypted[-16:] == SYNTHETIC_CRYPT15_TRAILER           # forced tail honoured
 
 
 def test_crypt15_generated_header_roundtrip(tmp_path):
@@ -298,19 +302,28 @@ def test_crypt15_bad_key_length_is_rejected(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Acceptance recipe: zlib level-1 output (magic bytes)
+# zlib level: a knob, not a conformance rule
+#
+# Re-pointed.  This test used to assert that the output stream starts 78 01
+# and that "default level 6 would be rejected".  Both claims are refuted:
+# WhatsApp's own writer emits 78 da (FLEVEL 3) on one backup and 78 01
+# (FLEVEL 0) on another, FLEVEL is informational per RFC 1950 2.2, and the
+# importer inflates with a bare InflaterInputStream that never reads it.
+# What is asserted now is the property that actually matters -- whatever
+# level is chosen, the payload inflates back to the same database.
 # ---------------------------------------------------------------------------
 
-def test_acceptance_recipe_uses_zlib_level_1(tmp_path):
+@pytest.mark.parametrize("level", [0, 1, 6, 9, -1])
+def test_any_zlib_level_round_trips_and_none_is_a_conformance_rule(tmp_path, level):
     decryptor = Decryptor()
     blob = decryptor.encrypt_crypt15(
         SQLITE_DB, SYNTHETIC_E2E_KEY_HEX,
         reference_header=SYNTHETIC_CRYPT15_HEADER,
-        trailer=SYNTHETIC_CRYPT15_TRAILER,
+        zlib_level=level,
     )
 
     # Open the encrypted payload with independent crypto (stdlib chain +
-    # raw Cryptodome) and inspect the compressed stream's magic bytes.
+    # raw Cryptodome) and inflate it.
     main_key = derive_main_key_independently(SYNTHETIC_E2E_KEY_HEX)
     iv = blob[8:24]
     header_len = len(SYNTHETIC_CRYPT15_HEADER)
@@ -318,12 +331,12 @@ def test_acceptance_recipe_uses_zlib_level_1(tmp_path):
     tag = blob[-32:-16]
     compressed = AES.new(main_key, AES.MODE_GCM, iv).decrypt_and_verify(ciphertext, tag)
 
-    assert compressed[:2] == b"\x78\x01"          # zlib level 1 (FLEVEL=0)
-    assert compressed[:2] != b"\x78\x9c"          # default level 6 would be rejected
     assert zlib.decompress(compressed) == SQLITE_DB
-    # Cross-check the level mapping itself.
-    assert zlib.compress(SQLITE_DB, 1)[:2] == b"\x78\x01"
-    assert zlib.compress(SQLITE_DB, 6)[:2] == b"\x78\x9c"
+    # The module reads the file back at every level too, and the file stays
+    # sealed -- the level cannot be chosen in a way that breaks either.
+    path = write_tmp(tmp_path, "level%d.crypt15" % level, blob)
+    assert decryptor.decrypt_crypt15(path, SYNTHETIC_E2E_KEY_HEX) == SQLITE_DB
+    assert verify_seal(blob)[0] is True
 
 
 # ---------------------------------------------------------------------------

@@ -385,10 +385,15 @@ class TestCrypt15ReEncryptMatrix:
             syn.SYNTH_E2E_KEY_HEX,
             reference_header=reference_header,
             trailer=trailer,
+            # Forcing the source file's 16 bytes is now an explicit,
+            # named-as-broken act: those bytes are an md5 seal over the
+            # SOURCE file, so they cannot be this file's seal. The seal
+            # itself is owned by tests/test_decryptor_seal.py.
+            allow_broken_seal=True,
         )
         path = syn.write_bytes(tmp_path, "re.crypt15", out)
         assert decryptor.decrypt_crypt15(path, syn.SYNTH_E2E_KEY_HEX) == PAYLOAD
-        assert out[-16:] == trailer, "recipe step 2: trailer preserved"
+        assert out[-16:] == trailer, "forced tail honoured verbatim"
         assert out[24:header_len] == reference_header[24:], "header byte-identical"
 
     @pytest.mark.parametrize("suffix_len", [100, 113, 300])
@@ -416,6 +421,7 @@ class TestCrypt15ReEncryptMatrix:
             syn.SYNTH_E2E_KEY_HEX,
             reference_header=reference_header,
             trailer=trailer,
+            allow_broken_seal=True,  # forced source bytes, not this file's seal
         )
         path = syn.write_bytes(tmp_path, "re-%d.crypt15" % suffix_len, out)
         assert decryptor.decrypt_crypt15(path, syn.SYNTH_E2E_KEY_HEX) == PAYLOAD

@@ -68,6 +68,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from dataclasses import fields
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -77,8 +78,17 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from Utility.acquisition import Acquirer, AcquisitionError
-from Utility.decryptor import Decryptor, DecryptorError
-from Utility.reconciler import Reconciler
+from Utility.decryptor import (
+    CRYPT15_SEAL_SIZE,
+    Decryptor,
+    DecryptorError,
+    verify_seal,
+)
+from Utility.reconciler import (
+    SEV_NOT_CHECKED,
+    Reconciler,
+    RepairOptions,
+)
 
 __all__ = ["main"]
 
@@ -293,15 +303,24 @@ def cmd_decrypt(args) -> int:
     return _EXIT_OK
 
 
-def _open_target(target: str) -> Reconciler:
+def _open_target(target: str, read_only: bool = False) -> Reconciler:
     """Open the canonical target store, naming the path on failure.
 
-    ``reconcile`` / ``gaps`` / ``verify`` all funnel through here so that
-    an unopenable target reads the same in all three, and so that a bare
-    ``file is not a database`` never reaches the user without its path.
+    ``reconcile`` / ``gaps`` / ``verify`` / ``preflight`` / ``repair`` all
+    funnel through here so that an unopenable target reads the same in all
+    of them, and so that a bare ``file is not a database`` never reaches the
+    user without its path.
+
+    Args:
+        target: Path to the target msgstore DB.
+        read_only: Forwarded to :class:`Reconciler`. ``preflight`` passes
+            ``True`` so that inspecting an archive cannot rewrite it -- the
+            default constructor adds four merge indexes, which changes the
+            file's bytes and therefore the md5 seal of any container built
+            from it.
     """
     try:
-        return Reconciler(target)
+        return Reconciler(target, read_only=read_only)
     except (OSError, sqlite3.Error) as exc:
         raise TargetOpenError(f"cannot open target {target}: {exc}") from exc
 
@@ -359,14 +378,143 @@ def cmd_verify(args) -> int:
     reconciler = _open_target(args.target)
     try:
         ok = reconciler.verify_zero_loss(list(args.sources))
+        surplus = reconciler.count_duplicate_pairs()
     finally:
         reconciler.close()
 
     if ok:
         print("PASS: every non-orphan source message exists in the target")
+        # verify_zero_loss answers "was anything LOST", which is a different
+        # question from "was anything DUPLICATED" -- it is a subset test and
+        # stays True on a target holding surplus copies. Printing the
+        # surplus count here is what stops a PASS from being read as a
+        # proof it never was.
+        print(
+            "note: this proves nothing was LOST, never that nothing was "
+            f"DUPLICATED -- surplus (jid, key_id) rows in the target: {surplus}"
+        )
         return _EXIT_OK
     print("FAIL: some non-orphan source messages are missing from the target")
     return _EXIT_ERROR
+
+
+def cmd_preflight(args) -> int:
+    """Check the importer invariants on a payload, writing nothing."""
+    reconciler = _open_target(args.target, read_only=True)
+    try:
+        report = reconciler.preflight()
+    finally:
+        reconciler.close()
+
+    for code in sorted(report.counts):
+        count = report.counts[code]
+        print(f"  {code:42} {'NOT-CHECKED' if count < 0 else count}")
+    for finding in report.findings:
+        if finding.severity == SEV_NOT_CHECKED:
+            continue
+        print(f"{finding.severity.upper()}: {finding.code} ({finding.count})")
+        print(f"    {finding.detail}")
+        if finding.repair:
+            flag = finding.repair.replace("_", "-")
+            print(f"    repair: wv.py repair {args.target} --{flag}")
+    for finding in report.unchecked_blockers:
+        print(f"NOT-CHECKED: {finding.code} -- {finding.detail}")
+
+    if report.restorable:
+        print("restorable: every blocker check RAN and found nothing")
+        return _EXIT_OK
+    print(
+        "NOT restorable: a blocker is present or could not be measured. "
+        "A blocker does not fail loudly on restore -- it de-indexes "
+        "silently, so do not stage this payload."
+    )
+    return _EXIT_ERROR
+
+
+def cmd_repair(args) -> int:
+    """Apply the named repairs to a payload. Mutates the file."""
+    flags = [f.name for f in fields(RepairOptions)]
+    if args.all:
+        options = RepairOptions.everything()
+    else:
+        chosen = {name: bool(getattr(args, name)) for name in flags}
+        if not any(chosen.values()):
+            print(
+                "error: name at least one repair (or --all); nothing was " "changed",
+                file=sys.stderr,
+            )
+            return _EXIT_USAGE
+        options = RepairOptions(**chosen)
+
+    reconciler = _open_target(args.target)
+    try:
+        report = reconciler.repair(options)
+    finally:
+        reconciler.close()
+
+    print(f"applied: {', '.join(report.applied) if report.applied else '(none)'}")
+    for item in report.not_applicable:
+        print(f"not applicable: {item}")
+    dedup = report.jid_dedup
+    if dedup is not None:
+        print(
+            f"jid de-duplication: {dedup.groups_collapsed}/"
+            f"{dedup.groups_found} group(s) collapsed, "
+            f"{dedup.rows_removed} jid row(s) removed, "
+            f"{dedup.referrers_updated} referrer(s) updated across "
+            f"{dedup.columns_scanned} pointer column(s)"
+        )
+        print(
+            f"  skipped: sentinel={dedup.sentinel_groups_skipped} "
+            f"unique-collision={dedup.collision_groups_skipped} "
+            f"blank={dedup.blank_groups_found}"
+        )
+        for column in sorted(dedup.per_column):
+            print(f"    {column}: {dedup.per_column[column]}")
+    for name, value in (
+        ("media rows dropped", report.media_dropped),
+        ("inbound statuses normalised", report.statuses_normalised),
+        ("jid rows pruned", report.jids_pruned),
+        ("jid rows pruned-skipped", report.jids_pruned_skipped),
+        ("receipt timestamps backfilled", report.receipt_timestamps_backfilled),
+        ("media cells backfilled", report.media_cells_backfilled),
+        ("sort_ids renumbered", report.sort_ids_renumbered),
+    ):
+        print(f"{name}: {value}")
+    if report.media_columns_unmappable:
+        print(
+            "media columns NOT backfilled (no proven value): "
+            + ", ".join(report.media_columns_unmappable)
+        )
+    return _EXIT_OK
+
+
+def cmd_verify_seal(args) -> int:
+    """Check each file's final 16 bytes against md5 of everything before.
+
+    Keyless. This is the gate WhatsApp's own importer applies before it
+    decrypts anything (``X/AbstractC3101HAh.A02``), and its ``if`` has no
+    ``else`` -- a wrong seal means no progress indicator ever appears. Worst
+    verdict wins across a batch so one bad file cannot be lost in a list.
+    """
+    worst = _EXIT_OK
+    for path in args.files:
+        try:
+            ok, computed, stored = verify_seal(path)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR     {path}: {exc}")
+            worst = _EXIT_USAGE
+            continue
+        if ok:
+            print(f"SEAL-OK   {path}  md5={computed}")
+            continue
+        if stored == "00" * CRYPT15_SEAL_SIZE:
+            print(f"ZERO-SEAL {path}  stored 16 zero bytes, correct is {computed}")
+        else:
+            print(f"MISMATCH  {path}  computed={computed} stored={stored}")
+        if worst != _EXIT_USAGE:
+            worst = _EXIT_ERROR
+    return worst
 
 
 def cmd_view(args) -> int:
@@ -482,6 +630,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="source DB(s) that must be fully contained",
     )
     p_ver.set_defaults(func=cmd_verify)
+
+    p_pre = sub.add_parser(
+        "preflight",
+        help="check the invariants WhatsApp's own importer enforces "
+        "(opens the payload read-only)",
+    )
+    p_pre.add_argument("target", help="payload msgstore DB to inspect")
+    p_pre.set_defaults(func=cmd_preflight)
+
+    p_rep = sub.add_parser(
+        "repair",
+        help="apply NAMED repairs to a payload (opt-in, mutates the file)",
+    )
+    p_rep.add_argument("target", help="payload msgstore DB to repair")
+    p_rep.add_argument(
+        "--all", action="store_true", help="every repair (read them first)"
+    )
+    for _flag in fields(RepairOptions):
+        p_rep.add_argument(
+            "--" + _flag.name.replace("_", "-"),
+            dest=_flag.name,
+            action="store_true",
+        )
+    p_rep.set_defaults(func=cmd_repair)
+
+    p_seal = sub.add_parser(
+        "verify-seal",
+        help="keyless integrity check: md5(file[:-16]) == file[-16:]",
+    )
+    p_seal.add_argument("files", nargs="+", help="crypt14/crypt15 file(s) to check")
+    p_seal.set_defaults(func=cmd_verify_seal)
 
     p_view = sub.add_parser("view", help="open a file in the viewer GUI")
     p_view.add_argument(

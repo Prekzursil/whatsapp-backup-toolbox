@@ -76,12 +76,25 @@ this program. If not, see <http://www.gnu.org/licenses/>.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
 
-__all__ = ["Reconciler", "IngestReport", "ReconciliationReport", "ChatGap"]
+__all__ = [
+    "Reconciler",
+    "IngestReport",
+    "ReconciliationReport",
+    "ChatGap",
+    "JidDedupReport",
+    "PreflightFinding",
+    "PreflightReport",
+    "RepairOptions",
+    "RepairReport",
+    "SEV_BLOCKER",
+    "SEV_DEFECT",
+    "SEV_NOT_CHECKED",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -258,6 +271,390 @@ _FOREIGN_MESSAGE_TABLES = (
 
 
 # ---------------------------------------------------------------------------
+# Restorability constants
+#
+# Every value below was MEASURED against the campaign's
+# ``msgstore-v5-native-base.db`` (726 MB, 615,235 message rows, of which
+# 603,486 are WhatsApp-written and 11,749 were inserted by this project) and
+# against WhatsApp 2.26.42.74's own importer. None of them is a guess; the
+# per-constant comment names the measurement. A constant that could not be
+# measured is absent rather than invented.
+# ---------------------------------------------------------------------------
+
+#: Values a WhatsApp-written ``*_jid_row_id`` column uses to mean "no jid" /
+#: "unknown jid" rather than a real ``jid._id``.
+#:
+#: Measured: every value in v5 that does not resolve to a ``jid`` row is
+#: exactly ``0`` or ``-1`` -- ``message.sender_jid_row_id`` 151,055x ``0``,
+#: ``message_quoted.sender_jid_row_id`` 8,261x ``0``,
+#: ``call_log.group_jid_row_id`` 884x ``0``,
+#: ``missed_call_logs.group_jid_row_id`` 143x ``0`` (100% of its rows),
+#: ``message_mentions.jid_row_id`` 32x ``-1``,
+#: ``thread_id.sender_jid_row_id`` 71x ``-1``. The ``jid`` table itself is
+#: gapless (``_id`` 1..431,199 over 431,199 rows), so there is not one
+#: genuinely dangling pointer in the file.
+#:
+#: Consequences, both load-bearing:
+#:  * "zero dangling jid referrers" is NOT a provable post-condition for any
+#:    store -- a WhatsApp-written store has ~160k of these by design. The
+#:    provable post-condition is "zero referrers pointing at a jid row this
+#:    de-duplication REMOVED", which is what the tests assert.
+#:  * a de-duplication must never rewrite a sentinel. A ``jid`` row whose
+#:    ``_id`` is ``0`` or ``-1`` (``INTEGER PRIMARY KEY`` permits both) is
+#:    therefore refused rather than collapsed: remapping it would silently
+#:    turn every "no jid" marker in the store into a reference to a real
+#:    contact.
+_JID_POINTER_SENTINELS: Tuple[int, ...] = (0, -1)
+
+#: Declared column types with INTEGER affinity (SQLite datatype rules 3.1),
+#: used to tell a jid *row pointer* from a column holding a raw jid string.
+#: Matched by exact declared name rather than SQLite's "the name contains
+#: INT" rule, which would also capture a hypothetical ``POINT``. Measured
+#: need: ``message_details.author_device_jid`` is declared ``INTEGER`` and
+#: is a real pointer (396,795/396,795 resolve), while
+#: ``away_messages.jid``, ``group_participants.jid`` and
+#: ``group_participants.gjid`` are declared ``TEXT`` and must never be
+#: rewritten to an id.
+_INTEGER_AFFINITY_TYPES: frozenset = frozenset(
+    (
+        "INT",
+        "INTEGER",
+        "TINYINT",
+        "SMALLINT",
+        "MEDIUMINT",
+        "BIGINT",
+        "UNSIGNED BIG INT",
+        "INT2",
+        "INT8",
+    )
+)
+
+#: ``message.message_type`` values that natively never carry a
+#: ``message_media`` row. Measured: media-per-type in v5 is
+#: {0: 4281, 1: 36691, 2: 3615, 3: 4084, 4: 3, 5: 10, 7: 237, 9: 8271,
+#: 13: 561, 15: 206, 20: 9792, 28: 30, 42: 3243, 43: 427, 62: 5, 64: 3,
+#: 81: 4, 82: 1}; types 0/4/5/7 sum to 4,531 and are 0 in the 11-merged
+#: Android-era store, so they are the iPhone converter's residue
+#: (``convert_iphone.py:198`` evaluates ``if media_fk:`` unconditionally
+#: while TYPE_MAP sends iPhone type 7 -> target type 0).
+_NON_MEDIA_MESSAGE_TYPES: Tuple[int, ...] = (0, 4, 5, 7)
+
+#: The closed ``jid.server`` vocabulary a WhatsApp-written store uses.
+#: Measured: v5 holds 12 distinct values; the 12th is ``'lid.status'``
+#: (15 rows) which is this project's own artifact -- native expresses "my
+#: status" as ``status_me`` / ``lid_me``. Removing it leaves exactly these 11.
+_NATIVE_JID_SERVERS: Tuple[str, ...] = (
+    "bot",
+    "broadcast",
+    "g.us",
+    "hosted",
+    "hosted.lid",
+    "lid",
+    "lid_me",
+    "newsletter",
+    "s.whatsapp.net",
+    "status_me",
+    "temp",
+)
+
+#: The one ``message._id`` that natively carries ``sort_id = 0``. Measured:
+#: v5 has exactly one ``sort_id = 0`` row and it is ``_id = 1``, the same
+#: sentinel every WhatsApp-written file carries. Flagging it would be the
+#: false alarm that destroys trust in the report, so it is excluded by ``_id``.
+_NATIVE_SORT_ID_SENTINEL_ROW = 1
+
+#: Value WhatsApp's writer uses for "no server receipt" -- measured ``-1``,
+#: non-NULL in 603,486/603,486 WhatsApp-written rows and NULL in all 11,749
+#: of ours. ``0`` would be a different (and wrong) claim.
+_RECEIPT_SERVER_TIMESTAMP_SENTINEL = -1
+
+#: ``message.status`` for a received message. Measured on the 603,486
+#: WhatsApp-written rows: ``from_me = 0`` carries
+#: {0: 482073, 13: 4759, 10: 4610, 16: 1334, 6: 432, 17: 278, 12: 245, 9: 3}
+#: -- ``1`` occurs ZERO times inbound, and ``0`` is 80% of inbound. Our own
+#: inbound rows are {0: 6144, 1: 3348}, so ``0`` both matches the native mode
+#: and matches the other two thirds of our own inbound rows.
+_NATIVE_INBOUND_STATUS = 0
+
+#: The transient OUTBOUND ``message.status`` that must never appear on an
+#: inbound row.
+_TRANSIENT_OUTBOUND_STATUS = 1
+
+#: Finding severities. ``SEV_BLOCKER`` means the app's own importer cannot
+#: express the state at all (a UNIQUE index or constraint rejects it);
+#: ``SEV_DEFECT`` means the state imports but diverges from what WhatsApp's
+#: own writer produces; ``SEV_NOT_CHECKED`` means the target lacks the table
+#: or column the check reads, which is reported rather than folded into a
+#: silent pass.
+SEV_BLOCKER = "blocker"
+SEV_DEFECT = "defect"
+SEV_NOT_CHECKED = "not-checked"
+
+#: States a WhatsApp-written store ALSO exhibits, which this validator
+#: therefore must NOT report. Measured counts are from v5 / the native phone
+#: DB. Flagging any of these would be a false alarm, and a validator that
+#: cries wolf is worse than none -- so there is a test
+#: (``test_preflight_is_silent_on_every_native_normal_state``) that builds a
+#: store exhibiting all of them and asserts the report is empty.
+_NATIVE_NORMAL_NOT_DEFECTS = (
+    "orphan messages whose chat_row_id resolves to no chat (12,233)",
+    "orphan receipt_user rows (1,727)",
+    "message._id gap groups (7,704)",
+    "sort_id-vs-timestamp inversions (4,996)",
+    "timestamps in the future (1,498)",
+    "received_timestamp = 0 (88,684)",
+    "chat.last_message_sort_id NULL (93.8% of chats)",
+    "message_details rows missing (65.7% native coverage)",
+    "jid_map coverage missing (417,716/431,134 native rows lack it)",
+    "jid pointers equal to the 0 / -1 sentinels (~160,000)",
+    "exactly one message with sort_id = 0, at _id = 1",
+)
+
+
+@dataclass(frozen=True)
+class _Check:
+    """One declarative pre-flight check.
+
+    Kept declarative on purpose: one loop in :meth:`Reconciler.preflight`
+    runs every entry, so adding a check adds no new control flow (and so no
+    new untested branch) to the validator.
+
+    Attributes:
+        code: Stable machine-readable identifier, used as the key in
+            :attr:`PreflightReport.counts` and never translated.
+        severity: :data:`SEV_BLOCKER` or :data:`SEV_DEFECT`.
+        needs: ``((table, (column, ...)), ...)`` the SQL reads. When any is
+            absent the check reports :data:`SEV_NOT_CHECKED` instead of
+            raising ``OperationalError`` or silently passing.
+        sql: A statement returning exactly one count.
+        params: Bound parameters for ``sql`` (identifiers are never bound,
+            which is why every check's SQL is a literal).
+        detail: Human explanation, including *why* it matters on restore.
+        repair: Name of the :class:`RepairOptions` flag that fixes it, or
+            ``""`` when no automatic repair is offered.
+    """
+
+    code: str
+    severity: str
+    needs: Tuple[Tuple[str, Tuple[str, ...]], ...]
+    sql: str
+    detail: str
+    repair: str = ""
+    params: Tuple[object, ...] = ()
+
+
+def _placeholders(values: Iterable[object]) -> str:
+    """``"?, ?, ?"`` for ``values`` -- a bound IN-list, never interpolation."""
+    return ", ".join("?" * len(tuple(values)))
+
+
+#: Every pre-flight check, in report order. Blockers first so a reader sees
+#: the restore-breaking states before the cosmetic ones.
+_PREFLIGHT_CHECKS: Tuple[_Check, ...] = (
+    _Check(
+        code="jid_raw_string_duplicates",
+        severity=SEV_BLOCKER,
+        needs=(("jid", ("raw_string",)),),
+        sql=(
+            "SELECT COUNT(*) FROM (SELECT raw_string FROM jid "
+            "WHERE raw_string IS NOT NULL GROUP BY raw_string "
+            "HAVING COUNT(*) > 1)"
+        ),
+        detail=(
+            "duplicate jid.raw_string group(s). The importer runs "
+            "'CREATE UNIQUE INDEX IF NOT EXISTS jid_raw_string_index ON "
+            "jid (raw_string)' -- the only raw_string index DDL in the APK, "
+            "and UNIQUE. A duplicate does NOT fail loudly: the "
+            "SQLiteConstraintException is caught per index and logged, "
+            "leaving a SILENTLY DE-INDEXED database with "
+            "MessagesDBHelper_RestoredIndexesPending=1. Counted in GROUPS, "
+            "not rows: the repair cost is the group's surplus jid rows PLUS "
+            "every referrer that points at them."
+        ),
+        repair="dedupe_jids",
+    ),
+    _Check(
+        code="chat_jid_row_id_duplicates",
+        severity=SEV_BLOCKER,
+        needs=(("chat", ("jid_row_id",)),),
+        sql=(
+            "SELECT COUNT(*) FROM (SELECT jid_row_id FROM chat "
+            "WHERE jid_row_id IS NOT NULL GROUP BY jid_row_id "
+            "HAVING COUNT(*) > 1)"
+        ),
+        detail=(
+            "chat rows sharing one jid_row_id. WhatsApp's own chat table "
+            "declares 'jid_row_id INTEGER UNIQUE' (enforced by "
+            "sqlite_autoindex_chat_1, verified in the app-written v5 file), "
+            "so this state cannot be imported at all. This module's own "
+            "bootstrap DDL omits that UNIQUE, which is how a store built "
+            "here can reach a state the app's schema forbids."
+        ),
+    ),
+    _Check(
+        code="jid_key_duplicates",
+        severity=SEV_BLOCKER,
+        needs=(("jid", ("user", "server", "agent", "device", "type")),),
+        sql=(
+            "SELECT COUNT(*) FROM (SELECT user, server, agent, device, type "
+            "FROM jid WHERE user IS NOT NULL AND server IS NOT NULL "
+            "AND agent IS NOT NULL AND device IS NOT NULL "
+            "AND type IS NOT NULL "
+            "GROUP BY user, server, agent, device, type HAVING COUNT(*) > 1)"
+        ),
+        detail=(
+            "duplicate (user, server, agent, device, type) group(s). This is "
+            "the app's SECOND unique jid index, 'jid_key_new_index', UNIQUE "
+            "over those five columns -- a distinct invariant from "
+            "jid_raw_string_duplicates, and it fails the same silent way "
+            "(the CREATE's SQLiteConstraintException is caught per index and "
+            "logged, leaving the store de-indexed). Measured 10 groups in "
+            "the campaign's v5 payload while raw_string reported 48, so a "
+            "validator that checked only raw_string returned restorable=True "
+            "on a payload this DDL rejects. Rows with a NULL in any of the "
+            "five are excluded on purpose: SQLite's UNIQUE treats NULLs as "
+            "distinct, so they cannot collide. No automatic repair is "
+            "offered: when the group is also a raw_string duplicate "
+            "'dedupe_jids' clears it as a side effect (measured: all 10 v5 "
+            "groups are), but a 5-tuple duplicate carrying DISTINCT "
+            "raw_strings is two different contacts by the app's other key "
+            "and merging them is not a decision this module makes silently."
+        ),
+    ),
+    _Check(
+        code="message_media_impossible",
+        severity=SEV_DEFECT,
+        needs=(
+            ("message_media", ("message_row_id",)),
+            ("message", ("_id", "message_type")),
+        ),
+        sql=(
+            "SELECT COUNT(*) FROM message_media mm "  # nosec B608 - see below
+            "JOIN message m ON m._id = mm.message_row_id "
+            # _placeholders interpolates only '?' markers; the values are bound
+            # from a module constant via _Check.params and never reach the text.
+            "WHERE m.message_type IN (%s)" % _placeholders(_NON_MEDIA_MESSAGE_TYPES)
+        ),
+        params=_NON_MEDIA_MESSAGE_TYPES,
+        detail=(
+            "message_media rows on message types that natively never carry "
+            "media (0/4/5/7). Native coverage is a clean partition; these "
+            "are the iPhone converter's residue and make the restored store "
+            "claim media for text messages."
+        ),
+        repair="drop_impossible_media",
+    ),
+    _Check(
+        code="message_status_inbound_transient",
+        severity=SEV_DEFECT,
+        needs=(("message", ("status", "from_me")),),
+        sql="SELECT COUNT(*) FROM message WHERE status = ? AND from_me = 0",
+        params=(_TRANSIENT_OUTBOUND_STATUS,),
+        detail=(
+            "messages with status=1 AND from_me=0 -- a transient OUTBOUND "
+            "state that occurs 0 times in 603,486 WhatsApp-written rows. "
+            "They also carry synthetic-looking key_ids and no covering "
+            "receipt_user / receipt_device rows."
+        ),
+        repair="normalise_inbound_status",
+    ),
+    _Check(
+        code="jid_server_out_of_vocabulary",
+        severity=SEV_DEFECT,
+        needs=(("jid", ("server",)),),
+        sql=(
+            "SELECT COUNT(*) FROM jid WHERE server IS NOT NULL "  # nosec B608 - only '?' markers are interpolated; the 11 server names are bound from a module constant via _Check.params
+            "AND server NOT IN (%s)" % _placeholders(_NATIVE_JID_SERVERS)
+        ),
+        params=_NATIVE_JID_SERVERS,
+        detail=(
+            "jid rows whose server is outside the closed 11-value vocabulary "
+            "a WhatsApp-written store uses (%s)." % ", ".join(_NATIVE_JID_SERVERS)
+        ),
+        repair="prune_out_of_vocabulary_jids",
+    ),
+    _Check(
+        code="message_sort_id_zero",
+        severity=SEV_DEFECT,
+        needs=(("message", ("_id", "sort_id")),),
+        sql="SELECT COUNT(*) FROM message WHERE sort_id = 0 AND _id <> ?",
+        params=(_NATIVE_SORT_ID_SENTINEL_ROW,),
+        detail=(
+            "messages with sort_id = 0 other than the _id = 1 sentinel every "
+            "WhatsApp-written file carries. Residue of a converter that did "
+            "not assign an ordering key."
+        ),
+        repair="renumber_zero_sort_ids",
+    ),
+    _Check(
+        code="message_receipt_server_timestamp_null",
+        severity=SEV_DEFECT,
+        needs=(("message", ("receipt_server_timestamp",)),),
+        sql=("SELECT COUNT(*) FROM message WHERE receipt_server_timestamp IS NULL"),
+        detail=(
+            "messages with a NULL receipt_server_timestamp where WhatsApp's "
+            "writer uses the sentinel -1 (non-NULL in 603,486/603,486 "
+            "native rows)."
+        ),
+        repair="backfill_receipt_server_timestamp",
+    ),
+    _Check(
+        code="jid_raw_string_blank",
+        severity=SEV_DEFECT,
+        needs=(("jid", ("raw_string",)),),
+        sql="SELECT COUNT(*) FROM jid WHERE raw_string IS NULL OR raw_string = ''",
+        detail=(
+            "jid rows with no usable raw_string. Not a blocker -- SQLite's "
+            "UNIQUE index treats NULLs as distinct, so they do not break "
+            "jid_raw_string_index (two '' rows would, and are counted by "
+            "jid_raw_string_duplicates as well) -- but every chat keyed on "
+            "one is an orphan this module can never place. Measured 0 in the "
+            "app-written v5 file."
+        ),
+    ),
+)
+
+#: ``message_media`` column-level NULL check, run separately because its
+#: column list is discovered from the target rather than declared.
+_MEDIA_NULL_CODE = "message_media_null_in_populated_column"
+
+#: Codes whose severity is :data:`SEV_BLOCKER`. Derived, never re-listed, so
+#: it cannot drift from :data:`_PREFLIGHT_CHECKS`. Used by
+#: :attr:`PreflightReport.restorable` so a blocker check that could not RUN
+#: is not reported as a blocker check that PASSED.
+_BLOCKER_CODES = frozenset(
+    check.code for check in _PREFLIGHT_CHECKS if check.severity == SEV_BLOCKER
+)
+
+#: Repairs, in execution order, with the target columns each one reads or
+#: writes. Declarative for the same reason as :data:`_PREFLIGHT_CHECKS`:
+#: :meth:`Reconciler.repair` is one loop, so the seventh repair costs no more
+#: untested control flow than the first. Each name is both the
+#: :class:`RepairOptions` attribute and the ``_repair_<name>`` method.
+_REPAIRS: Tuple[Tuple[str, Tuple[Tuple[str, Tuple[str, ...]], ...]], ...] = (
+    ("dedupe_jids", (("jid", ("_id", "raw_string")),)),
+    (
+        "drop_impossible_media",
+        (
+            ("message_media", ("message_row_id",)),
+            ("message", ("_id", "message_type")),
+        ),
+    ),
+    ("normalise_inbound_status", (("message", ("status", "from_me")),)),
+    (
+        "prune_out_of_vocabulary_jids",
+        (("jid", ("_id", "server")), ("chat", ("_id", "jid_row_id"))),
+    ),
+    (
+        "backfill_receipt_server_timestamp",
+        (("message", ("receipt_server_timestamp",)),),
+    ),
+    ("backfill_media_sentinels", (("message_media", ()),)),
+    ("renumber_zero_sort_ids", (("message", ("_id", "sort_id")),)),
+)
+
+
+# ---------------------------------------------------------------------------
 # Reports
 # ---------------------------------------------------------------------------
 
@@ -334,6 +731,190 @@ class ReconciliationReport:
     gaps: List[ChatGap] = field(default_factory=list)
 
 
+@dataclass
+class JidDedupReport:
+    """Outcome of collapsing duplicate ``jid.raw_string`` rows.
+
+    Attributes:
+        groups_found: Duplicate ``raw_string`` groups seen (truthy
+            raw_strings only -- a group of ``''`` rows is counted in
+            ``blank_groups_found`` instead).
+        groups_collapsed: Groups actually collapsed to one canonical row.
+        rows_removed: Surplus ``jid`` rows deleted. Always
+            ``sum(len(group) - 1)`` over the collapsed groups.
+        referrers_updated: Referrer row updates performed. This is the number
+            that makes a de-duplication correct rather than cosmetic: fixing
+            only the ``jid`` table leaves every pointer aimed at a row that
+            no longer exists. Measured scale for the campaign's v5 store:
+            48 groups, 48 jid rows removed, 1,938 referrer updates.
+        per_column: ``"table.column" -> rows updated``, for every discovered
+            referrer that actually pointed at a collapsed row.
+        columns_scanned: Referrer columns discovered in the target schema
+            (100 in the app-written v5 schema's 312 tables).
+        sentinel_groups_skipped: Groups refused because a member's ``_id`` is
+            a :data:`_JID_POINTER_SENTINELS` value, so remapping it would
+            rewrite every "no jid" marker in the store.
+        collision_groups_skipped: Groups refused because collapsing them
+            would put two rows in a column under a single-column UNIQUE
+            index -- the ``chat.jid_row_id UNIQUE`` case. Reported, not
+            forced: merging two chat rows is a semantic decision this module
+            does not make silently.
+        blank_groups_found: Duplicate groups whose ``raw_string`` is ``''``.
+            Reported, never collapsed: two unkeyable jid rows are not
+            evidence of one contact, and SQLite's UNIQUE index *does* reject
+            them, so they stay visible to :meth:`Reconciler.preflight`.
+    """
+
+    groups_found: int = 0
+    groups_collapsed: int = 0
+    rows_removed: int = 0
+    referrers_updated: int = 0
+    per_column: Dict[str, int] = field(default_factory=dict)
+    columns_scanned: int = 0
+    sentinel_groups_skipped: int = 0
+    collision_groups_skipped: int = 0
+    blank_groups_found: int = 0
+
+
+@dataclass
+class PreflightFinding:
+    """One thing wrong with a payload, named and counted.
+
+    Attributes:
+        code: Stable machine identifier (see :data:`_PREFLIGHT_CHECKS`).
+        severity: :data:`SEV_BLOCKER`, :data:`SEV_DEFECT` or
+            :data:`SEV_NOT_CHECKED`.
+        count: Rows (or groups, for the duplicate checks) affected. ``-1``
+            for :data:`SEV_NOT_CHECKED`, which means "not measured", never
+            "zero".
+        detail: Human explanation including the restore-time consequence.
+        repair: :class:`RepairOptions` flag that fixes it, or ``""``.
+    """
+
+    code: str
+    severity: str
+    count: int
+    detail: str
+    repair: str = ""
+
+
+@dataclass
+class PreflightReport:
+    """What :meth:`Reconciler.preflight` found, before anything is staged.
+
+    Attributes:
+        findings: Non-zero findings plus every :data:`SEV_NOT_CHECKED`
+            report. A check that ran and found nothing produces no finding --
+            its measured ``0`` is in :attr:`counts`.
+        counts: ``code -> measured count`` for *every* check, so a caller can
+            tell "ran, found none" (``0``) from "could not run" (``-1``).
+    """
+
+    findings: List[PreflightFinding] = field(default_factory=list)
+    counts: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def blockers(self) -> List[PreflightFinding]:
+        """Findings the app's own importer cannot express at all."""
+        return [f for f in self.findings if f.severity == SEV_BLOCKER]
+
+    @property
+    def defects(self) -> List[PreflightFinding]:
+        """Findings that import but diverge from WhatsApp's own writer."""
+        return [f for f in self.findings if f.severity == SEV_DEFECT]
+
+    @property
+    def not_checked(self) -> List[PreflightFinding]:
+        """Checks that could not run because the target lacks their inputs."""
+        return [f for f in self.findings if f.severity == SEV_NOT_CHECKED]
+
+    @property
+    def unchecked_blockers(self) -> List[PreflightFinding]:
+        """Blocker checks that could not run on this target."""
+        return [f for f in self.not_checked if f.code in _BLOCKER_CODES]
+
+    @property
+    def restorable(self) -> bool:
+        """``True`` only when every blocker check RAN and found nothing.
+
+        A blocker check that could not run is ``NOT-CHECKED``, never green,
+        so :attr:`unchecked_blockers` fails this just like a real finding
+        does.
+
+        Deliberately *not* named ``ok``: a payload with zero blockers can
+        still carry every defect class, and a clean blocker list is not a
+        prediction that a restore will succeed -- only that none of the
+        importer invariants this validator knows about is violated.
+        """
+        return not self.blockers and not self.unchecked_blockers
+
+
+@dataclass
+class RepairOptions:
+    """Which repairs :meth:`Reconciler.repair` may perform.
+
+    Every flag defaults to ``False``. That is the whole point: the archives
+    are records of last resort, so a repair only ever runs because a caller
+    named it. :meth:`Reconciler.preflight` is the read-only default and each
+    of its findings names the flag that fixes it.
+    """
+
+    dedupe_jids: bool = False
+    drop_impossible_media: bool = False
+    normalise_inbound_status: bool = False
+    prune_out_of_vocabulary_jids: bool = False
+    backfill_receipt_server_timestamp: bool = False
+    backfill_media_sentinels: bool = False
+    renumber_zero_sort_ids: bool = False
+
+    @classmethod
+    def everything(cls) -> "RepairOptions":
+        """Every repair enabled -- for a caller that has read all of them."""
+        return cls(**{f.name: True for f in fields(cls)})
+
+
+@dataclass
+class RepairReport:
+    """What :meth:`Reconciler.repair` actually changed.
+
+    Attributes:
+        applied: Repair names that ran, in execution order.
+        not_applicable: ``"name (target lacks ...)"`` for a repair that was
+            requested but whose inputs are absent. Reported rather than
+            silently skipped.
+        jid_dedup: :class:`JidDedupReport` when ``dedupe_jids`` ran.
+        media_dropped: Impossible ``message_media`` rows deleted.
+        statuses_normalised: ``status=1 AND from_me=0`` rows rewritten to
+            :data:`_NATIVE_INBOUND_STATUS`.
+        jids_pruned: Out-of-vocabulary ``jid`` rows deleted (with their
+            chats).
+        jids_pruned_skipped: Out-of-vocabulary ``jid`` rows left alone
+            because something still refers to them or their chats hold
+            content -- deleting those would lose data.
+        receipt_timestamps_backfilled: NULL ``receipt_server_timestamp``
+            values replaced with the native ``-1`` sentinel.
+        media_cells_backfilled: NULL ``message_media`` cells filled from a
+            value the store itself proves is that column's constant.
+        media_columns_unmappable: ``message_media`` columns left NULL
+            because this store carries no single constant for them, so any
+            fill would be fabricated. Reported on purpose -- see
+            :meth:`Reconciler._repair_backfill_media_sentinels`.
+        sort_ids_renumbered: ``sort_id = 0`` rows given a fresh ordering key.
+    """
+
+    applied: List[str] = field(default_factory=list)
+    not_applicable: List[str] = field(default_factory=list)
+    jid_dedup: Optional[JidDedupReport] = None
+    media_dropped: int = 0
+    statuses_normalised: int = 0
+    jids_pruned: int = 0
+    jids_pruned_skipped: int = 0
+    receipt_timestamps_backfilled: int = 0
+    media_cells_backfilled: int = 0
+    media_columns_unmappable: List[str] = field(default_factory=list)
+    sort_ids_renumbered: int = 0
+
+
 # ---------------------------------------------------------------------------
 # Reconciler
 # ---------------------------------------------------------------------------
@@ -354,39 +935,88 @@ class Reconciler:
     #: Minimum tables a source/target must have to be meaningful.
     REQUIRED_TABLES = ("jid", "chat", "message", "message_media")
 
-    def __init__(self, target_path: str):
+    def __init__(self, target_path: str, read_only: bool = False):
         """Open (and if needed bootstrap) the canonical target store.
 
         Args:
             target_path: Path to the target msgstore DB. Created (with the
-                canonical schema) if it does not exist or lacks tables.
+                canonical schema) if it does not exist or lacks tables --
+                unless *read_only*, which never creates anything.
+            read_only: Open the target through a ``?mode=ro`` URI and skip
+                both bootstrap steps, so merely constructing a
+                :class:`Reconciler` cannot change the file by a single byte.
+                This is NOT a nicety. The default constructor runs
+                :meth:`_ensure_schema` and :meth:`_ensure_indexes`, so
+                pointing the *inspection* API at an archive rewrote it:
+                measured on a 53,248-byte store, ``Reconciler(path)`` alone
+                moved its sha256 and grew it to 69,632 bytes by adding four
+                merge indexes. For an archive-of-record -- and for the
+                plaintext whose md5 a crypt15 seal covers -- that is a
+                mutation nobody asked for. :meth:`preflight`,
+                :meth:`gap_report`, :meth:`verify_zero_loss` and
+                :meth:`count_duplicate_pairs` are all read-only operations
+                and all work in this mode; every writing method refuses with
+                a named error instead of an opaque "attempt to write a
+                readonly database".
 
         Raises:
-            sqlite3.Error: If the path exists but is not a usable SQLite DB.
+            sqlite3.Error: If the path exists but is not a usable SQLite DB,
+                or (in *read_only* mode) if it does not exist at all.
             ValueError: If the path holds a foreign schema whose ``jid`` /
                 ``chat`` / ``message`` tables lack the columns this module
                 identifies messages by.
         """
         self.target_path = str(target_path)
+        self._read_only = bool(read_only)
         self._target_file = Path(self.target_path).resolve()
-        if not self._target_file.parent.exists():
-            self._target_file.parent.mkdir(parents=True, exist_ok=True)
-        # uri=True so ATTACH can later use read-only file: URIs.
-        self._conn = sqlite3.connect(
-            "file:" + quote(self._target_file.as_posix(), safe="/:"), uri=True
-        )
+        if self._read_only:
+            # No mkdir, no CREATE: a read-only open of a path that is not
+            # already a database is an error, not an invitation to make one.
+            self._conn = sqlite3.connect(
+                self._readonly_uri(self._target_file), uri=True
+            )
+        else:
+            if not self._target_file.parent.exists():
+                self._target_file.parent.mkdir(parents=True, exist_ok=True)
+            # uri=True so ATTACH can later use read-only file: URIs.
+            self._conn = sqlite3.connect(
+                "file:" + quote(self._target_file.as_posix(), safe="/:"), uri=True
+            )
         try:
-            self._ensure_schema()
+            if not self._read_only:
+                self._ensure_schema()
             # Validate before the indexes: ``idx_jid_raw_string`` itself needs
             # ``jid.raw_string``, so a foreign target must be rejected with a
             # schema message rather than an OperationalError from the DDL.
             self._validate_target_schema()
-            self._ensure_indexes()
+            if not self._read_only:
+                self._ensure_indexes()
         except Exception:
             # Never leak the handle: on Windows an open connection keeps a
             # lock on the file the caller is about to inspect or delete.
             self._conn.close()
             raise
+
+    @property
+    def read_only(self) -> bool:
+        """``True`` when this handle cannot write to the target."""
+        return self._read_only
+
+    def _require_writable(self, operation: str) -> None:
+        """Refuse a mutating operation on a read-only handle.
+
+        Args:
+            operation: The method name, quoted back to the caller.
+
+        Raises:
+            ValueError: Always, when this handle is read-only.
+        """
+        if self._read_only:
+            raise ValueError(
+                "%s() writes to the target, but this Reconciler was opened "
+                "read-only. Re-open with Reconciler(path) -- and copy the "
+                "file first if it is an archive you cannot replace." % operation
+            )
 
     # -- public API ---------------------------------------------------------
 
@@ -403,9 +1033,11 @@ class Reconciler:
 
         Raises:
             FileNotFoundError: If ``source_path`` does not exist.
-            ValueError: If the source is the target file itself.
+            ValueError: If the source is the target file itself, or if this
+                handle was opened read-only.
             sqlite3.Error: On database corruption (transaction rolled back).
         """
+        self._require_writable("ingest")
         src = self._open_source(source_path)
         label = source_label or Path(source_path).name
         try:
@@ -585,7 +1217,24 @@ class Reconciler:
         return gaps
 
     def close(self) -> None:
-        """Commit and close the target connection."""
+        """Commit and close the target connection.
+
+        The commit is unconditional even in :attr:`read_only` mode, and
+        that is deliberate rather than an oversight. An ``if not
+        self._read_only`` guard was written here first and then deleted,
+        because it provably could not change behaviour: measured on a
+        ``?mode=ro`` connection, ``commit()`` raises nothing and writes
+        nothing in every state one can be in -- clean, after an explicit
+        ``BEGIN`` (which IS accepted), and after a write inside that
+        transaction was refused at the VFS layer with
+        ``OperationalError: attempt to write a readonly database``. The
+        transaction can therefore never hold a change to flush. A branch that
+        cannot be made to behave differently is dead code that reads like
+        protection, so the measured fact is pinned by
+        ``test_read_only_close_writes_nothing_because_commit_is_a_no_op``
+        instead -- that test asserts the file's sha256, which is the thing
+        that actually matters and would catch SQLite ever changing.
+        """
         self._conn.commit()
         self._conn.close()
 
@@ -1169,3 +1818,808 @@ class Reconciler:
             if not names.get(raw):
                 names[raw] = subject or ""
         return names
+
+    # -- restorability: pre-flight validation -------------------------------
+
+    def preflight(self) -> PreflightReport:
+        """Check the invariants the app's own importer enforces.
+
+        Read-only. Run this *before* anyone stages a file: a payload that
+        violates :data:`SEV_BLOCKER` invariants does not fail loudly on
+        restore, it de-indexes silently, which is the failure mode that
+        cannot be noticed from the phone.
+
+        Every check reports one of three states and never conflates them:
+        a measured count > 0 (a finding), a measured ``0`` (no finding, the
+        zero is in :attr:`PreflightReport.counts`), or
+        :data:`SEV_NOT_CHECKED` because the target lacks the table/column
+        the check reads. The states a WhatsApp-written store also exhibits
+        (:data:`_NATIVE_NORMAL_NOT_DEFECTS`) are deliberately not checked at
+        all -- reporting them would be a false alarm.
+
+        Returns:
+            :class:`PreflightReport`.
+        """
+        report = PreflightReport()
+        for check in _PREFLIGHT_CHECKS:
+            missing = self._missing_requirements(check.needs)
+            if missing:
+                report.counts[check.code] = -1
+                report.findings.append(
+                    PreflightFinding(
+                        code=check.code,
+                        severity=SEV_NOT_CHECKED,
+                        count=-1,
+                        detail="not checked: target lacks %s" % ", ".join(missing),
+                        repair=check.repair,
+                    )
+                )
+                continue
+            count = int(self._conn.execute(check.sql, check.params).fetchone()[0])
+            report.counts[check.code] = count
+            if count:
+                report.findings.append(
+                    PreflightFinding(
+                        code=check.code,
+                        severity=check.severity,
+                        count=count,
+                        detail=check.detail,
+                        repair=check.repair,
+                    )
+                )
+        self._preflight_media_nulls(report)
+        return report
+
+    def _preflight_media_nulls(self, report: PreflightReport) -> None:
+        """Add the ``message_media`` NULL-vs-sentinel finding to ``report``.
+
+        Separate from :data:`_PREFLIGHT_CHECKS` because the column list is
+        discovered from the target, not declared.
+
+        The criterion is narrow on purpose, and the first draft of it was
+        wrong in exactly the way section 5 warns about. "NULL in a column
+        this store otherwise populates" reports 1,308,650 cells on the
+        campaign's v5 store, 27,177 of which are ``file_path`` NULLs that
+        WhatsApp's own writer produces too -- a false alarm under a sentence
+        claiming native leaves none.
+
+        What IS a divergence is a *cohort*: two or more columns that are NULL
+        on exactly the same rows. That is the signature of one writer
+        skipping a block of columns on a block of rows, and it is what the
+        measurement shows: 15 ``message_media`` columns are non-NULL in
+        65,800/65,800 WhatsApp-written rows and NULL in 5,664/5,664 of ours,
+        all on the same 5,664 rows. A column with its own distinct NULL
+        row-set (``file_path`` 32,040, ``media_job_uuid`` 16,311,
+        ``message_url`` 5,673 ...) is native behaviour and is not reported;
+        nor are the 5 columns that are NULL in all 71,530 rows, which
+        WhatsApp does not write either.
+
+        The row-set is compared by the fingerprint
+        ``(count, sum, min, max)`` of the NULL rows' ``message_row_id``,
+        which is a heuristic: a fingerprint collision would over-report.
+        It only affects this read-only report -- the repair independently
+        requires a proven constant before it writes anything.
+
+        Args:
+            report: Report to append to (mutated in place).
+        """
+        cols = self._columns(self._conn, "message_media")
+        if "message_row_id" not in cols:
+            report.counts[_MEDIA_NULL_CODE] = -1
+            report.findings.append(
+                PreflightFinding(
+                    code=_MEDIA_NULL_CODE,
+                    severity=SEV_NOT_CHECKED,
+                    count=-1,
+                    detail=(
+                        "not checked: target lacks message_media"
+                        if not cols
+                        else "not checked: target lacks message_media.message_row_id"
+                    ),
+                    repair="backfill_media_sentinels",
+                )
+            )
+            return
+        cohorts: Dict[Tuple[object, ...], List[str]] = {}
+        nulls_by_col: Dict[str, int] = {}
+        for col in cols:
+            quoted = self._q(col)
+            row = self._conn.execute(
+                "SELECT SUM(%s IS NULL), SUM(%s IS NOT NULL), "
+                "SUM(CASE WHEN %s IS NULL THEN message_row_id END), "
+                "MIN(CASE WHEN %s IS NULL THEN message_row_id END), "
+                "MAX(CASE WHEN %s IS NULL THEN message_row_id END) "
+                "FROM message_media"
+                % (quoted, quoted, quoted, quoted, quoted)  # nosec B608 - quoted
+            ).fetchone()
+            if not (row[0] and row[1]):
+                continue
+            nulls_by_col[col] = int(row[0])
+            cohorts.setdefault((int(row[0]), row[2], row[3], row[4]), []).append(col)
+        shared = sorted(
+            col for group in cohorts.values() if len(group) > 1 for col in group
+        )
+        total = sum(nulls_by_col[col] for col in shared)
+        report.counts[_MEDIA_NULL_CODE] = total
+        if total:
+            report.findings.append(
+                PreflightFinding(
+                    code=_MEDIA_NULL_CODE,
+                    severity=SEV_DEFECT,
+                    count=total,
+                    detail=(
+                        "NULL cells across %d message_media column(s) that are "
+                        "NULL on exactly the same rows (%s) -- the signature of "
+                        "a writer that skipped a block of columns. WhatsApp's "
+                        "own writer leaves these non-NULL on every media row it "
+                        "writes." % (len(shared), ", ".join(shared))
+                    ),
+                    repair="backfill_media_sentinels",
+                )
+            )
+
+    def _missing_requirements(
+        self, needs: Tuple[Tuple[str, Tuple[str, ...]], ...]
+    ) -> List[str]:
+        """Which of ``needs`` the target does not have.
+
+        Args:
+            needs: ``((table, (column, ...)), ...)``. An empty column tuple
+                requires only the table.
+
+        Returns:
+            Human names (``"table"`` or ``"table.column"``) of everything
+            absent; empty when the target satisfies ``needs``.
+        """
+        missing: List[str] = []
+        for table, cols in needs:
+            if not self._table_exists(self._conn, table):
+                missing.append(table)
+                continue
+            present = set(self._columns(self._conn, table))
+            missing += ["%s.%s" % (table, c) for c in cols if c not in present]
+        return missing
+
+    def count_duplicate_pairs(self) -> int:
+        """Surplus ``message`` rows sharing one ``(raw_string, key_id)`` pair.
+
+        The half of the proof :meth:`verify_zero_loss` structurally cannot
+        make. ``verify_zero_loss`` is a set-based ``EXCEPT``: it shows every
+        source pair reached the target, and it is blind by construction to a
+        target that holds the same pair twice. This counts exactly that.
+
+        NULL ``key_id`` rows are excluded, because they are the documented
+        exception to row-level idempotence -- they carry no stanza id, cannot
+        be compared for identity, and are always inserted on purpose.
+
+        Invariant under :meth:`deduplicate_jids`: collapsing two ``jid`` rows
+        that share a ``raw_string`` cannot change any pair, because both rows
+        already resolved to that same ``raw_string``. The tests assert the
+        pair multiset is byte-identical across a de-duplication, so the
+        zero-loss proof keeps meaning what it claims.
+
+        Returns:
+            ``row count - distinct pair count`` (``0`` when every pair is
+            unique).
+        """
+        rows, distinct = self._conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT j.raw_string || char(31) || m.key_id) "
+            "FROM message m "
+            "JOIN chat c ON c._id = m.chat_row_id "
+            "JOIN jid j ON j._id = c.jid_row_id "
+            "WHERE j.raw_string IS NOT NULL AND j.raw_string <> '' "
+            "AND m.key_id IS NOT NULL"
+        ).fetchone()
+        return int(rows) - int(distinct)
+
+    # -- restorability: jid referrer discovery ------------------------------
+
+    def jid_referrer_columns(self) -> List[Tuple[str, str]]:
+        """Every ``(table, column)`` in the target that points at ``jid._id``.
+
+        Discovered from the live schema, not hardcoded -- WhatsApp's schema
+        is 312 tables wide and a hardcoded pair of columns is exactly the
+        "naive fix" that leaves the store de-indexed. Two independent
+        mechanisms are unioned:
+
+        * **row-id name shape** -- a column named ``jid_row_id`` /
+          ``lid_row_id`` or ending in ``_jid_row_id`` / ``_lid_row_id``.
+          Measured: ``jid_row_id`` alone finds 100 columns in the v5 schema.
+          ``lid_row_id`` was MISSING from an earlier version of this rule
+          and is not hypothetical: the real v5 declares ``jid_map
+          (lid_row_id INTEGER PRIMARY KEY NOT NULL, ...)`` and
+          ``lid_display_name.lid_row_id``, carrying 13,418 and 14,231
+          populated pointers that resolve to ``jid._id`` 13,418/13,418 and
+          14,231/14,231. It deliberately does *not* match the CSV columns
+          that hold several ids at once
+          (``message_ephemeral_setting.user_jid_row_id_csv``,
+          ``status_privacy_custom_list.member_jids``) -- rewriting one as a
+          single integer id would corrupt it.
+        * **integer jid-named columns** -- a column named ``jid`` or ending
+          in ``_jid`` *whose declared type has INTEGER affinity*. This is
+          what catches ``message_details.author_device_jid``, which the real
+          v5 declares ``INTEGER`` (396,795 populated, 396,795 resolving) --
+          a row pointer despite reading like a string column. The type test
+          is what keeps the genuinely textual ones out: measured in v5,
+          ``away_messages.jid``, ``group_participants.jid`` and
+          ``group_participants.gjid`` are all declared ``TEXT``, and
+          rewriting any of them to an integer id would destroy the value.
+        * **declared foreign keys** -- any ``REFERENCES jid(_id)``. Measured:
+          the app-written v5 file declares ZERO foreign keys, which is
+          precisely why the name rules have to carry the work; this branch
+          covers a schema that does declare them under another name.
+
+        Soundness was measured, not assumed: for all 100 ``jid_row_id``
+        columns in v5, every non-NULL value either resolves to a ``jid`` row
+        or is one of the ``0`` / ``-1`` sentinels, and the three columns the
+        two widened rules add resolve 424,444/424,444. There is no column in
+        that set pointing somewhere other than ``jid``.
+
+        Returns:
+            Sorted, de-duplicated ``(table, column)`` pairs, excluding
+            ``jid`` itself.
+        """
+        found = set(self._pointer_columns("jid_row_id", skip="jid"))
+        found.update(self._pointer_columns("lid_row_id", skip="jid"))
+        found.update(self._integer_jid_named_columns(skip="jid"))
+        for table in self._user_tables():
+            for row in self._conn.execute(
+                "PRAGMA foreign_key_list(%s)" % self._q(table)
+            ):
+                if str(row[2]).lower() == "jid" and str(row[4] or "_id") == "_id":
+                    found.add((table, row[3]))
+        return sorted(found)
+
+    def _integer_jid_named_columns(self, skip: str = "") -> List[Tuple[str, str]]:
+        """Columns named ``jid`` / ``*_jid`` that are declared INTEGER.
+
+        The type test is the whole point: the same name shape covers both
+        real row pointers (``message_details.author_device_jid INTEGER``)
+        and raw jid *strings* (``away_messages.jid TEXT``), and repointing a
+        string column at a row id would silently destroy it. Affinity is
+        matched against :data:`_INTEGER_AFFINITY_TYPES` by exact declared
+        name rather than SQLite's "contains INT" rule, which would also
+        capture a hypothetical ``POINT``.
+
+        Args:
+            skip: A table to leave out (``jid`` never points at itself).
+
+        Returns:
+            Sorted ``(table, column)`` pairs.
+        """
+        found: List[Tuple[str, str]] = []
+        for table in self._user_tables():
+            if table == skip:
+                continue
+            for row in self._conn.execute("PRAGMA table_info(%s)" % self._q(table)):
+                low = str(row[1]).lower()
+                if low != "jid" and not low.endswith("_jid"):
+                    continue
+                if str(row[2] or "").strip().upper() in _INTEGER_AFFINITY_TYPES:
+                    found.append((table, row[1]))
+        return sorted(found)
+
+    def _pointer_columns(self, suffix: str, skip: str = "") -> List[Tuple[str, str]]:
+        """Columns named ``suffix`` or ending in ``_<suffix>``, by name shape.
+
+        Args:
+            suffix: ``"jid_row_id"`` or ``"chat_row_id"``.
+            skip: A table to leave out (a table never points at itself).
+
+        Returns:
+            Sorted ``(table, column)`` pairs.
+        """
+        found: List[Tuple[str, str]] = []
+        tail = "_" + suffix
+        for table in self._user_tables():
+            if table == skip:
+                continue
+            for row in self._conn.execute("PRAGMA table_info(%s)" % self._q(table)):
+                low = str(row[1]).lower()
+                if low == suffix or low.endswith(tail):
+                    found.append((table, row[1]))
+        return sorted(found)
+
+    def _user_tables(self) -> List[str]:
+        """Target table names, excluding SQLite's own ``sqlite_*`` tables."""
+        return [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+
+    def _unique_pointer_columns(
+        self, columns: Iterable[Tuple[str, str]]
+    ) -> Set[Tuple[str, str]]:
+        """Referrer columns that sit alone under a UNIQUE index.
+
+        Collapsing a duplicate group would put two rows in such a column and
+        raise ``IntegrityError`` mid-transaction. Measured: ``chat`` declares
+        ``jid_row_id INTEGER UNIQUE`` (``sqlite_autoindex_chat_1``), so this
+        is the real case, not a hypothetical.
+
+        Two mechanisms, because one of them is invisible to the other:
+
+        * a *single-column* UNIQUE index, read from ``PRAGMA index_list``.
+        * a *single-column* PRIMARY KEY, read from ``PRAGMA table_info``'s
+          ``pk`` flag. An ``INTEGER PRIMARY KEY`` is a rowid alias and
+          SQLite lists NO index for it, so the first mechanism cannot see
+          it -- and the real v5 declares ``jid_map (lid_row_id INTEGER
+          PRIMARY KEY NOT NULL, ...)``, a jid pointer in exactly that shape.
+          Without this branch such a collision would escape prediction and
+          surface as a raised ``IntegrityError`` instead of a counted skip.
+
+        A *composite* UNIQUE or PRIMARY KEY whose member is a jid pointer is
+        still not predicted here; it instead raises out of
+        :meth:`deduplicate_jids` with the whole repair rolled back, which is
+        safe but louder.
+
+        Args:
+            columns: ``(table, column)`` pairs to classify.
+
+        Returns:
+            The subset under a single-column UNIQUE index or PRIMARY KEY.
+        """
+        unique: Set[Tuple[str, str]] = set()
+        for table, col in columns:
+            for idx in self._conn.execute("PRAGMA index_list(%s)" % self._q(table)):
+                if not idx[2]:  # not a UNIQUE index
+                    continue
+                info = [
+                    r[2]
+                    for r in self._conn.execute(
+                        "PRAGMA index_info(%s)" % self._q(idx[1])
+                    )
+                ]
+                if info == [col]:
+                    unique.add((table, col))
+            pk_cols = [
+                r[1]
+                for r in self._conn.execute("PRAGMA table_info(%s)" % self._q(table))
+                if r[5]
+            ]
+            if pk_cols == [col]:
+                unique.add((table, col))
+        return unique
+
+    # -- restorability: jid de-duplication ---------------------------------
+
+    def _duplicate_raw_string_groups(self) -> List[Tuple[str, List[int]]]:
+        """Duplicate ``jid.raw_string`` groups with a *usable* raw_string.
+
+        Returns:
+            ``[(raw_string, [sorted _ids]), ...]`` ordered by raw_string.
+            ``''`` groups are excluded -- see
+            :attr:`JidDedupReport.blank_groups_found`.
+        """
+        out: List[Tuple[str, List[int]]] = []
+        for raw, ids in self._conn.execute(
+            "SELECT raw_string, GROUP_CONCAT(_id) FROM jid "
+            "WHERE raw_string IS NOT NULL AND raw_string <> '' "
+            "GROUP BY raw_string HAVING COUNT(*) > 1 ORDER BY raw_string"
+        ):
+            out.append((raw, sorted(int(x) for x in str(ids).split(","))))
+        return out
+
+    def deduplicate_jids(self) -> JidDedupReport:
+        """Collapse duplicate ``jid.raw_string`` rows AND repoint referrers.
+
+        The canonical row is the lowest ``_id`` in the group (the oldest, and
+        the one this module's own ``tgt_jid_by_raw`` lookup already prefers,
+        so ingest and repair agree on identity).
+
+        What makes this correct rather than cosmetic is the second half:
+        every column discovered by :meth:`jid_referrer_columns` is repointed
+        at the canonical row *before* the surplus rows are deleted. Fixing
+        only the ``jid`` table would leave ~1,938 pointers (for the
+        campaign's v5 store) aimed at rows that no longer exist, and would
+        still leave duplicates behind in any store where a referrer blocks
+        the delete.
+
+        A group is refused, counted and left visible to :meth:`preflight`
+        rather than forced, when collapsing it would either rewrite a
+        :data:`_JID_POINTER_SENTINELS` id or violate a single-column UNIQUE
+        index. Runs in one transaction, rolled back on any error.
+
+        Returns:
+            :class:`JidDedupReport`.
+
+        Raises:
+            ValueError: If this handle was opened read-only.
+        """
+        self._require_writable("deduplicate_jids")
+        report = JidDedupReport()
+        groups = self._duplicate_raw_string_groups()
+        report.groups_found = len(groups)
+        report.blank_groups_found = int(
+            self._conn.execute(
+                "SELECT COUNT(*) FROM (SELECT raw_string FROM jid "
+                "WHERE raw_string = '' GROUP BY raw_string HAVING COUNT(*) > 1)"
+            ).fetchone()[0]
+        )
+        if not groups:
+            return report
+
+        columns = self.jid_referrer_columns()
+        report.columns_scanned = len(columns)
+        unique_cols = self._unique_pointer_columns(columns)
+
+        plan: Dict[int, int] = {}
+        for _raw, ids in groups:
+            usable = [i for i in ids if i not in _JID_POINTER_SENTINELS]
+            if len(usable) != len(ids):
+                report.sentinel_groups_skipped += 1
+                continue
+            if self._would_break_unique(unique_cols, ids):
+                report.collision_groups_skipped += 1
+                continue
+            for drop in usable[1:]:
+                plan[drop] = usable[0]
+            report.groups_collapsed += 1
+        if not plan:
+            return report
+
+        try:
+            self._apply_jid_plan(plan, columns, report)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return report
+
+    def _would_break_unique(
+        self, unique_cols: Iterable[Tuple[str, str]], ids: List[int]
+    ) -> bool:
+        """``True`` when collapsing ``ids`` would duplicate a UNIQUE column.
+
+        Args:
+            unique_cols: Referrer columns under a single-column UNIQUE index.
+            ids: Every ``jid._id`` in the duplicate group.
+
+        Returns:
+            ``True`` when any such column already holds more than one of
+            ``ids`` -- after the collapse those rows would collide.
+        """
+        marks = _placeholders(ids)
+        for table, col in sorted(unique_cols):
+            distinct = self._conn.execute(
+                "SELECT COUNT(DISTINCT %s) FROM %s WHERE %s IN (%s)"
+                % (
+                    self._q(col),
+                    self._q(table),
+                    self._q(col),
+                    marks,
+                ),  # nosec B608 - identifiers quoted via _q; ids are bound
+                ids,
+            ).fetchone()[0]
+            if distinct > 1:
+                return True
+        return False
+
+    def _apply_jid_plan(
+        self,
+        plan: Dict[int, int],
+        columns: Iterable[Tuple[str, str]],
+        report: JidDedupReport,
+    ) -> None:
+        """Repoint every referrer per ``plan``, then delete the surplus rows.
+
+        One ``UPDATE`` per referrer column (not per row) via a temp mapping
+        table, so the cost is proportional to the schema's width rather than
+        to the referrer count.
+
+        Args:
+            plan: ``surplus jid._id -> canonical jid._id``.
+            columns: Referrer columns from :meth:`jid_referrer_columns`.
+            report: Mutated with the per-column and total update counts.
+        """
+        self._conn.execute("DROP TABLE IF EXISTS temp._wv_jid_dedup")
+        self._conn.execute(
+            "CREATE TEMP TABLE _wv_jid_dedup ("
+            "old_id INTEGER PRIMARY KEY, keep_id INTEGER NOT NULL)"
+        )
+        self._conn.executemany(
+            "INSERT INTO _wv_jid_dedup (old_id, keep_id) VALUES (?, ?)",
+            sorted(plan.items()),
+        )
+        for table, col in columns:
+            cur = self._conn.execute(
+                "UPDATE %s SET %s = "
+                "(SELECT keep_id FROM _wv_jid_dedup WHERE old_id = %s.%s) "
+                "WHERE %s IN (SELECT old_id FROM _wv_jid_dedup)"
+                % (
+                    self._q(table),
+                    self._q(col),
+                    self._q(table),
+                    self._q(col),
+                    self._q(col),
+                )  # nosec B608 - identifiers quoted via _q
+            )
+            if cur.rowcount > 0:
+                report.per_column["%s.%s" % (table, col)] = cur.rowcount
+                report.referrers_updated += cur.rowcount
+        report.rows_removed = self._conn.execute(
+            "DELETE FROM jid WHERE _id IN (SELECT old_id FROM _wv_jid_dedup)"
+        ).rowcount
+        self._conn.execute("DROP TABLE IF EXISTS temp._wv_jid_dedup")
+
+    # -- restorability: optional repairs ------------------------------------
+
+    def repair(self, options: Optional[RepairOptions] = None) -> RepairReport:
+        """Apply the repairs ``options`` names -- and only those.
+
+        Opt-in by construction: ``repair()`` with no arguments changes
+        nothing and returns an empty report. The archives are records of
+        last resort and a silent mutation of them is unrecoverable, so the
+        caller has to name each repair. :meth:`preflight` is the read-only
+        default and every finding carries the flag that fixes it.
+
+        A requested repair whose inputs the target lacks is recorded in
+        :attr:`RepairReport.not_applicable` instead of being skipped
+        silently.
+
+        Args:
+            options: Which repairs to run. ``None`` means none.
+
+        Returns:
+            :class:`RepairReport` naming what ran and what it changed.
+
+        Raises:
+            ValueError: If this handle was opened read-only. The check runs
+                before ``options`` is even consulted, so an empty
+                ``repair()`` on a read-only handle also refuses rather than
+                appearing to succeed on a file it could never have written.
+        """
+        self._require_writable("repair")
+        opts = options or RepairOptions()
+        report = RepairReport()
+        try:
+            for name, needs in _REPAIRS:
+                if not getattr(opts, name):
+                    continue
+                missing = self._missing_requirements(needs)
+                if missing:
+                    report.not_applicable.append(
+                        "%s (target lacks %s)" % (name, ", ".join(missing))
+                    )
+                    continue
+                # Dispatch by name so a seventh repair costs no extra branch.
+                getattr(self, "_repair_" + name)(report)
+                report.applied.append(name)
+            self._conn.commit()
+        except Exception:
+            # Without this the exception propagates with the transaction still
+            # open, and ``close()``'s commit would then PERSIST a half-applied
+            # repair. ``dedupe_jids`` is the one exception: it commits its own
+            # work (it is atomic and idempotent), so a later failure leaves it
+            # applied and the rest rolled back.
+            self._conn.rollback()
+            raise
+        return report
+
+    def _repair_dedupe_jids(self, report: RepairReport) -> None:
+        """Run :meth:`deduplicate_jids` and attach its report."""
+        report.jid_dedup = self.deduplicate_jids()
+
+    def _repair_drop_impossible_media(self, report: RepairReport) -> None:
+        """Delete ``message_media`` rows on non-media message types.
+
+        DROP, not retype. Retyping the *message* (0 -> 1) to justify the
+        media row would invent an image message out of a text message and
+        change what the owner's history says; deleting a media row that
+        WhatsApp's own type partition says cannot exist only removes a claim
+        about a file. The message, its text and its ``key_id`` are untouched,
+        so the zero-loss proof is unaffected.
+        """
+        report.media_dropped = self._conn.execute(
+            "DELETE FROM message_media WHERE message_row_id IN "
+            "(SELECT _id FROM message WHERE message_type IN (%s))"
+            % _placeholders(
+                _NON_MEDIA_MESSAGE_TYPES
+            ),  # nosec B608 - bound placeholders only
+            _NON_MEDIA_MESSAGE_TYPES,
+        ).rowcount
+
+    def _repair_normalise_inbound_status(self, report: RepairReport) -> None:
+        """Rewrite ``status=1 AND from_me=0`` to the native inbound status."""
+        report.statuses_normalised = self._conn.execute(
+            "UPDATE message SET status = ? WHERE status = ? AND from_me = 0",
+            (_NATIVE_INBOUND_STATUS, _TRANSIENT_OUTBOUND_STATUS),
+        ).rowcount
+
+    def _repair_prune_out_of_vocabulary_jids(self, report: RepairReport) -> None:
+        """Delete out-of-vocabulary ``jid`` rows that hold nothing.
+
+        A *prune*, not a server rewrite, and that choice was forced by
+        measurement. The 15 ``server='lid.status'`` rows in the campaign's v5
+        store all have ``raw_string LIKE '%@lid.status'``, so fixing
+        ``server`` alone would leave ``raw_string`` inconsistent -- and
+        rewriting ``raw_string`` is not available either, because the native
+        ``status_me`` / ``lid_me`` rows do NOT use an ``@<server>`` suffix
+        (measured: 0 of 2), so there is no native shape to copy. Any value
+        written there would be fabricated.
+
+        What *is* measurable is that those rows hold nothing: 15 jid rows,
+        15 chats, 0 messages, 0 message_media rows, and no referrer outside
+        ``chat.jid_row_id`` (verified against all 100 discovered jid-pointer
+        columns). Deleting an empty artifact is provably lossless; inventing
+        a raw_string is not. A row that fails that test is counted in
+        ``jids_pruned_skipped`` and left exactly as it is.
+        """
+        candidates = [
+            int(r[0])
+            for r in self._conn.execute(
+                "SELECT _id FROM jid WHERE server IS NOT NULL "
+                "AND server NOT IN (%s) ORDER BY _id"
+                % _placeholders(_NATIVE_JID_SERVERS),  # nosec B608 - bound
+                _NATIVE_JID_SERVERS,
+            )
+        ]
+        if not candidates:
+            return
+        jid_columns = [
+            pair
+            for pair in self.jid_referrer_columns()
+            if pair != ("chat", "jid_row_id")
+        ]
+        chat_columns = self._pointer_columns("chat_row_id", skip="chat")
+        prunable: List[int] = []
+        for jid_id in candidates:
+            if self._jid_is_prunable(jid_id, jid_columns, chat_columns):
+                prunable.append(jid_id)
+            else:
+                report.jids_pruned_skipped += 1
+        if not prunable:
+            return
+        marks = _placeholders(prunable)
+        self._conn.execute(
+            "DELETE FROM chat WHERE jid_row_id IN (%s)" % marks,  # nosec B608 - bound
+            prunable,
+        )
+        report.jids_pruned = self._conn.execute(
+            "DELETE FROM jid WHERE _id IN (%s)" % marks,  # nosec B608 - bound
+            prunable,
+        ).rowcount
+
+    def _jid_is_prunable(
+        self,
+        jid_id: int,
+        jid_columns: Iterable[Tuple[str, str]],
+        chat_columns: Iterable[Tuple[str, str]],
+    ) -> bool:
+        """``True`` when deleting ``jid_id`` and its chats loses nothing.
+
+        Both halves are schema-discovered rather than enumerated, for the
+        same reason the de-duplication's referrer list is: the prune deletes
+        ``chat`` rows as well as ``jid`` rows, so a hand-written list of
+        "things that point at a chat" would miss one and leave a dangling
+        ``chat_row_id`` behind.
+
+        Args:
+            jid_id: Candidate ``jid._id``.
+            jid_columns: jid-pointer columns, ``chat.jid_row_id`` excluded
+                (that is the pointer the prune is entitled to delete).
+            chat_columns: ``chat_row_id``-shaped columns outside ``chat``.
+
+        Returns:
+            ``True`` only when nothing points at the jid's chats and nothing
+            but those chats points at the jid.
+        """
+        chat_ids = [
+            int(r[0])
+            for r in self._conn.execute(
+                "SELECT _id FROM chat WHERE jid_row_id = ?", (jid_id,)
+            )
+        ]
+        if chat_ids and self._any_pointer_in(chat_columns, chat_ids):
+            return False
+        return not self._any_pointer_in(jid_columns, [jid_id])
+
+    def _any_pointer_in(
+        self, columns: Iterable[Tuple[str, str]], ids: List[int]
+    ) -> bool:
+        """``True`` when any of ``columns`` holds any of ``ids``.
+
+        Args:
+            columns: ``(table, column)`` pairs to scan.
+            ids: Row ids to look for (bound, never interpolated).
+
+        Returns:
+            ``True`` on the first hit.
+        """
+        marks = _placeholders(ids)
+        for table, col in columns:
+            found = self._conn.execute(
+                "SELECT COUNT(*) FROM %s WHERE %s IN (%s)"
+                % (
+                    self._q(table),
+                    self._q(col),
+                    marks,
+                ),  # nosec B608 - identifiers quoted via _q; ids are bound
+                ids,
+            ).fetchone()[0]
+            if found:
+                return True
+        return False
+
+    def _repair_backfill_receipt_server_timestamp(self, report: RepairReport) -> None:
+        """Replace NULL ``receipt_server_timestamp`` with the native ``-1``."""
+        report.receipt_timestamps_backfilled = self._conn.execute(
+            "UPDATE message SET receipt_server_timestamp = ? "
+            "WHERE receipt_server_timestamp IS NULL",
+            (_RECEIPT_SERVER_TIMESTAMP_SENTINEL,),
+        ).rowcount
+
+    def _repair_backfill_media_sentinels(self, report: RepairReport) -> None:
+        """Fill NULL ``message_media`` cells -- only where the store proves
+        the value.
+
+        A column is filled only when every non-NULL value it holds in this
+        store is the *same* value: that constant is then a measured sentinel,
+        not a guess. A column that varies, or that is entirely NULL, is
+        appended to ``media_columns_unmappable`` and left alone.
+
+        This is where the brief's "backfill the 15 message_media columns" ask
+        is honestly only half-satisfiable, and the measurement says so: of
+        the 15 columns that are non-NULL in 65,800/65,800 WhatsApp-written
+        media rows and NULL in all 5,664 of ours, NONE is constant natively
+        -- they carry between 2 (``transcoded``, ``has_streaming_sidecar``)
+        and 53,770 (``media_key_timestamp``) distinct values. There is no
+        sentinel to copy, so filling them would be fabrication and this
+        repair refuses. The columns that *are* constant in-store
+        (measured in v5: ``first_viewed_timestamp``=0, ``metadata_url``='',
+        ``media_key_domain``=0, ``premium_message``=0, ``is_offloaded``=0)
+        are the ones it fills.
+        """
+        for col in self._columns(self._conn, "message_media"):
+            quoted = self._q(col)
+            nulls, distinct = self._conn.execute(
+                "SELECT SUM(%s IS NULL), COUNT(DISTINCT %s) FROM message_media"
+                % (quoted, quoted)  # nosec B608 - identifier quoted via _q
+            ).fetchone()
+            if not nulls:
+                continue
+            if distinct != 1:
+                report.media_columns_unmappable.append(col)
+                continue
+            value = self._conn.execute(
+                "SELECT %s FROM message_media WHERE %s IS NOT NULL LIMIT 1"
+                % (quoted, quoted)  # nosec B608 - identifier quoted via _q
+            ).fetchone()[0]
+            report.media_cells_backfilled += self._conn.execute(
+                "UPDATE message_media SET %s = ? WHERE %s IS NULL"
+                % (quoted, quoted),  # nosec B608 - identifier quoted via _q
+                (value,),
+            ).rowcount
+
+    def _repair_renumber_zero_sort_ids(self, report: RepairReport) -> None:
+        """Give every ``sort_id = 0`` row a fresh ordering key.
+
+        The ``_id = 1`` sentinel row every WhatsApp-written file carries is
+        left alone -- renumbering it would *introduce* a divergence.
+        """
+        ids = [
+            int(r[0])
+            for r in self._conn.execute(
+                "SELECT _id FROM message WHERE sort_id = 0 AND _id <> ? ORDER BY _id",
+                (_NATIVE_SORT_ID_SENTINEL_ROW,),
+            )
+        ]
+        if not ids:
+            return
+        next_sort = (
+            int(
+                self._conn.execute(
+                    "SELECT COALESCE(MAX(sort_id), 0) FROM message"
+                ).fetchone()[0]
+            )
+            + 1
+        )
+        for mid in ids:
+            self._conn.execute(
+                "UPDATE message SET sort_id = ? WHERE _id = ?", (next_sort, mid)
+            )
+            next_sort += 1
+        report.sort_ids_renumbered = len(ids)

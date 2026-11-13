@@ -174,6 +174,34 @@ jobs:
           fi
           echo "checked"
 
+          echo "--- seal escape hatches in production code ---"
+          # The defect that cost this campaign nine restore attempts was a
+          # container whose final 16 bytes were not md5(everything before):
+          # 4 of 7 project-written files carried an all-zero seal and 3
+          # carried a DONOR file's seal. Both are now refused by
+          # Decryptor.encrypt_crypt15 unless a caller explicitly passes
+          # allow_broken_seal=True, whose only legitimate use is building a
+          # file the importer is MEANT to reject. A production builder that
+          # passed that flag would reinstate the whole defect silently, so
+          # the flag -- and the trailer= override it gates -- must not appear
+          # outside tests/ and the decryptor's own definition.
+          if grep -rn 'allow_broken_seal' --include='*.py' . \
+               | grep -vE '^\./(tests|build|dist|wmv-venv)/' \
+               | grep -v '^\./Utility/decryptor\.py:'; then
+            echo "::error::allow_broken_seal appears outside tests/ and Utility/decryptor.py. That flag exists only to build a deliberately-unimportable file for a negative test; in production it re-creates the all-zero / copied-donor seal defect the seal gate was added to stop."
+            status=1
+          else
+            echo "none"
+          fi
+          if grep -rnE '\btrailer[[:space:]]*=' --include='*.py' . \
+               | grep -vE '^\./(tests|build|dist|wmv-venv)/' \
+               | grep -v '^\./Utility/decryptor\.py:'; then
+            echo "::error::A trailer= override appears outside tests/ and Utility/decryptor.py. The final 16 bytes are COMPUTED from the finished file; overriding them is only ever a negative-test affordance."
+            status=1
+          else
+            echo "none"
+          fi
+
           echo "--- competing coverage configs ---"
           for f in .coveragerc setup.cfg tox.ini; do
             if [ -f "$f" ] && grep -qE '^\[(coverage:|run\]|report\])' "$f"; then

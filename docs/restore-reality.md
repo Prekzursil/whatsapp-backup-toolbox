@@ -2,17 +2,24 @@
 
 > ## The one thing to know
 >
-> **You cannot take a merged or edited archive from this tool and restore it onto
-> a phone.** The key will be accepted. The import will then start, display no
-> progress, and never finish — indefinitely.
+> **No merged or edited archive from this tool has ever been restored onto a
+> phone.** Nine attempts over 13.5 hours of wall time reached the same state: the
+> key is accepted, the import starts, no progress percentage ever appears, and it
+> never finishes.
 >
-> This is an **open, unsolved problem**. It is not a configuration mistake, not a
-> missing flag, and not something a future version of this repository is known to
-> be able to fix. Do not build a plan, a migration, or an expectation on it.
+> As of **2026-11-06** the *cause* of that state is measured rather than guessed
+> — and it is embarrassingly small (§3a). The *fix* is **not** demonstrated. A
+> file built the newly-understood way has never been staged to a device, so
+> nothing here licenses the sentence "restore works now". Do not build a plan, a
+> migration, or an expectation on it.
+>
+> This repository still ships **no restore path** and still never writes to a
+> device (§6).
 
 If you are here because you want your merged history on your phone: read
-[§7 What to do instead](#7-what-to-do-instead) and stop. The rest of this document
-exists so that nobody has to rediscover the dead end.
+[§7 What to do instead](#7-what-to-do-instead). The rest of this document exists
+so that nobody has to rediscover the dead end — or re-litigate the parts of it
+that have since been settled by measurement.
 
 ---
 
@@ -23,22 +30,28 @@ backup file in local storage (or Google Drive), asks for the end-to-end key if
 the backup is encrypted, and then imports the message store into the app's
 private database.
 
-There are **two separate gates** in that flow, and they fail independently:
+There are **three** gates in that flow, and they fail independently. All nine
+staged attempts got past the first and none got past the second:
 
-| Gate | What it checks | Status for a synthetic archive |
+| Gate | What it checks | Status for the nine files that were staged |
 |---|---|---|
-| **Key validation** | Can the app decrypt the file with the key you typed? | **Passes** — with the acceptance recipe below |
-| **Import** | Will the app actually ingest the decrypted store? | **Fails silently** — it loops forever |
+| **Key validation** | Can the app derive a key and parse the header? | **Passed** |
+| **Container integrity** | Do the file's final 16 bytes equal `md5()` of everything before them? | **Failed, all nine** — measured, and it is a hard gate (§3a) |
+| **Import** | Will the app ingest the decrypted store and finish? | **Never reached.** Everything past the integrity gate is code those files never executed |
 
 Almost all public writing on this subject only ever reached gate 1 and concluded
-"it works". It does not. Getting the key accepted is the easy half.
+"it works". It does not. Getting the key accepted is the easy third.
+
+A file written *today* can pass gate 2 — that is what changed on 2026-11-06
+(§3a). Nothing has yet been observed passing gate 3.
 
 ---
 
-## 2. The three established facts
+## 2. What is measured
 
-Each of these is an **observation** from a real restore campaign (21 October –
-5 November 2026) against WhatsApp Android build **2.26.42**, not a theory.
+Each of these is an **observation**, from a real restore campaign (21 October –
+5 November 2026) against WhatsApp Android build **2.26.42**, plus a read-only
+analysis of build **2.26.42.74**'s own code on 6 November 2026.
 
 ### Fact 1 — A backup WhatsApp itself produced restores fine
 
@@ -50,9 +63,9 @@ the app. Repeated and confirmed.
 This is the control case. It establishes that the device, the account, the key
 entry, the file staging location and the overall procedure were all correct.
 
-### Fact 2 — A synthetic/merged/re-encrypted archive gets its key ACCEPTED, then the importer silently loops
+### Fact 2 — Every file that was staged got its key accepted and then stalled, silently
 
-Using the acceptance recipe (§3), a re-encrypted merged archive reaches:
+Every synthetic candidate reached:
 
 - key accepted — the app moves past the key screen and says it is restoring
   messages;
@@ -61,79 +74,94 @@ Using the acceptance recipe (§3), a re-encrypted merged archive reaches:
   completes.
 
 In the longest observation this state was left running for **13.5 hours**. In ten
-of those hours it wrote about **6 MB** total and consumed roughly 190 CPU-minutes.
-The control case (Fact 1) finished in 90 seconds. It is not slow — it is stuck.
+of those hours it wrote about **6 MB** total and consumed roughly 190
+CPU-minutes. The control case (Fact 1) finished in 90 seconds. It is not slow —
+it is stuck.
 
 The loop reproduced on **every** synthetic candidate tried, including one built on
-the phone's **own native schema** with only merged rows added. That rules out the
-obvious hypotheses: it is not a schema-version mismatch, and it is not the merge
-logic producing a malformed database.
+the phone's **own native schema** with only merged rows added.
 
-The conclusion drawn, and still the best available explanation: **build 2.26.42
-has an undocumented importer gate that distinguishes files the WhatsApp app
-produced from files anything else produced**, and it refuses the latter by
-hanging rather than by reporting an error.
+### Fact 3 — The cause is a 16-byte checksum our own writer filled with zeros
 
-### Fact 3 — Therefore this is unsolved
+**Superseded framing, recorded so it is not repeated:** this document previously
+concluded that "build 2.26.42 has an undocumented importer gate that
+distinguishes files the WhatsApp app produced from files anything else produced".
+That conclusion is now **withdrawn**. It was an inference from nine failures, and
+it was wrong in the way that matters: there is a gate, but it does not inspect
+provenance at all. It computes a checksum — one this project's encryptors never
+computed (§3a).
 
-The avenue was pursued to exhaustion within that campaign and abandoned in favour
-of the fallback in §7. **No one has demonstrated a synthetic-archive restore on
-this build.** This repository does not claim to, and no part of its code path is
-advertised as doing so.
+### Fact 4 — Therefore this is still unsolved, for a smaller reason than it looked
+
+**No one has demonstrated a synthetic-archive restore on this build.** This
+repository does not claim to, and no part of its code path is advertised as doing
+so. What changed on 2026-11-06 is the size of the remaining unknown, not the
+status of the capability.
 
 ---
 
-## 3. The acceptance recipe — what it is, and what it does *not* buy you
+## 3. What a well-formed container actually requires
 
-Re-encrypting a plaintext store into a crypt15 file that build 2.26.42 will
-*accept the key for* requires two non-obvious things beyond correct AES-256-GCM:
+Re-encrypting a plaintext store into a crypt15 file needs four things beyond
+correct AES-256-GCM. The first is the one nine attempts missed.
 
-> **CORRECTED 2026-11-06 — read this before using the recipe below.** Direct
-> measurement of genuine app-written backups refuted both halves of the recipe as
-> originally written. See §3a. The short version: the final 16 bytes are
-> `md5(everything before them)` and must be **computed**, never copied; and the
-> zlib level is **not** an invariant.
+1. **The final 16 bytes must be `md5()` of every preceding byte** — computed from
+   the finished file, never copied from a donor. This is the blocker. See §3a.
+2. **The header is a varint-length-delimited protobuf** (this tool copies one
+   from a source file and replaces only the 16-byte IV slot). There is **no magic
+   137- or 196-byte length to hit**: the importer parses it with
+   `GeneratedMessageLite.parseDelimitedFrom`, and the IV is a protobuf field, not
+   a file offset. (Measured: grepping the six backup classes in the APK for
+   `137` / `196` / `0x89` returns zero hits.)
+3. **If the header carries a `jidSuffix` field it must match the phone's own
+   account**, which is why an own-account donor header passes and a borrowed one
+   would not.
+4. **Nothing else in the header is a gate.** `appVersion_` and `cleanedDb_` are
+   read *after* the integrity-check-success log — one into a `SharedPreferences`
+   key, one into a telemetry field. A stale `appVersion_` from an older writer
+   build is measured harmless.
+
+### Two requirements that were never requirements
+
+> **CORRECTED 2026-11-06.** Direct measurement of genuine app-written backups,
+> and of the app's own code, refuted both halves of the "acceptance recipe" this
+> document used to carry.
 
 1. ~~**zlib compression level 1** — the stream must begin `78 01`; levels 6/9
-   (`78 9C`, `78 DA`) cause the app to reject the key.~~ **REFUTED.** Genuine
-   app-written WhatsApp backups were measured carrying **`78 da` (FLEVEL 3)** —
-   a 4.5 MB backup used `78 da` while a 288 MB backup from build 2.26.42.74 used
-   `78 01`. WhatsApp's own files disagree on compression level, so level cannot be
-   what the app validates. The key rejections attributed to zlib level were almost
-   certainly caused by the trailer being wrong (item 2).
+   (`78 9C`, `78 DA`) cause the app to reject the key.~~ **REFUTED, with the
+   mechanism.** WhatsApp's own writer chooses the level *by file size*:
+
+   ```java
+   // X/AbstractC3101HAh.java:302 (decompiled 2.26.42.74)
+   new DeflaterOutputStream(..., new Deflater(length / 1048576 >= <threshold> ? 1 : 9, false));
+   ```
+
+   So the app emits level 1 (`78 01`) on a large backup and level 9 (`78 da`) on
+   a small one — which is exactly what the local corpus shows (a 288 MB
+   app-written file is `78 01`, a 4.5 MB app-written file is `78 da`). The
+   importer inflates with a bare `InflaterInputStream`, and `FLEVEL` is
+   informational only (RFC 1950 §2.2). Level cannot be what the app validates.
+
+   What then caused the **key rejections** on attempt 6? Honest answer:
+   **unknown.** It was not the zlib level, and it was probably not the seal
+   either — a wrong seal is measured to produce a *silent stall after* the key is
+   accepted (attempts 4, 7 and 8 all had wrong seals and all had their key
+   accepted). So one earlier defect in those specific candidates is still
+   unaccounted for. Do not let this table's tidiness hide that.
 2. ~~**The original file's 16-byte trailer**, preserved verbatim.~~ **WRONG
-   PROCEDURE.** Those 16 bytes are a checksum of the file's own contents
-   (§3a), so a donor file's trailer is valid *only* if the payload is byte-identical
-   to that donor's. Copying it onto a modified payload produces an invalid file.
-   It must be **computed**.
-
-Additionally the header protobuf is copied byte-identical from the source file,
-with only the 16-byte IV slot at `[8:24]` replaced.
-
-This is implemented in `Utility/decryptor.py`:
-
-```python
-Decryptor().encrypt_crypt15(
-    plaintext_db,          # raw SQLite bytes
-    e2e_key_hex,           # 64-hex-char E2E key (placeholder in docs, never a real one)
-    reference_header,      # the original crypt15 header, including its length varint
-    trailer=original_last_16_bytes,
-)
-```
-
-**What the recipe buys you:** the key screen passes. That is all.
-
-**What it does not buy you:** an import that completes. Facts 2 and 3 were
-observed *with* the recipe applied correctly. The recipe is the solution to a
-different problem than the one you probably care about.
+   PROCEDURE.** Those 16 bytes are a checksum *of the file's own contents*, so a
+   donor's trailer is valid only if the payload is byte-identical to that donor's.
+   Stapling it onto a modified payload produces an invalid file — and the local
+   corpus contains four files that prove it (§3a).
 
 ---
 
-## 3a. The container checksum (measured 2026-11-06)
+## 3a. The container seal (measured 2026-11-06)
 
-**The final 16 bytes of a WhatsApp backup are `md5()` of every preceding byte.**
-
-That is a keyless property — no backup key is needed to check or compute it:
+**The final 16 bytes of a WhatsApp backup are `md5()` of every preceding byte**,
+i.e. of the varint length prefix + the BackupPrefix protobuf + the GCM ciphertext
++ the 16-byte GCM tag. That is a keyless property — no backup key is needed to
+check it or to compute it:
 
 ```bash
 # These two values are equal for every file WhatsApp wrote.
@@ -141,77 +169,183 @@ head -c $(( $(stat -c %s FILE) - 16 )) FILE | md5sum      # computed
 tail -c 16 FILE | xxd -p                                   # stored
 ```
 
-Measured across the local corpus:
+### It is verified by the local importer, and the gate has no `else`
 
-| Files | Checksum matches |
+From the app's own decompiled code (build 2.26.42.74, pulled read-only from the
+owner's own handset):
+
+```java
+// X/AbstractC3101HAh.A02() — the check
+MessageDigest messageDigest = MessageDigest.getInstance("MD5");          // :48
+String strA05 = FXU.A05(file, messageDigest, file.length() - 16);        // :52
+...
+if (strA05.equals(strA07)) { ... }                                       // :99
+//   strA07 = hex of the final 16 bytes; result code 1 = pass, 2 = mismatch
+//   (other codes: 4 = jid-suffix mismatch, 5 = protobuf prefix unparseable)
+
+// X/AbstractC3101HAh.A03() — the gate, encrypted branch
+h4wA02 = abstractC0882G7s.A02();                                         // :156
+if (h4wA02.A00 == 1) {                                                   // :157
+    Log.i("BackupFile/restoreSingleFileBackup/file-integrity-check/success");
+    ...
+    inflaterInputStream = new InflaterInputStream(...);                  // :177
+    while (true) { ... interfaceC5544ICm.CL3(i, i2, atomicLong.get(), length); }  // :196
+}
+// ← no else. Execution falls to close / close / return.                 // :234-236
+```
+
+Three consequences, all of them measured rather than reasoned:
+
+1. **A wrong seal means nothing is ever decrypted.** The `Cipher`, the
+   `InflaterInputStream` and the copy loop all live inside that `if`.
+2. **A wrong seal means no percentage can ever appear.** The encrypted path's
+   only progress callback (`CL3`, line 196) is inside the same block. Before the
+   gate the screen is an indeterminate bar reading "Restoring messages…" with no
+   number — which is exactly the screen that was watched for 13.5 hours. (The
+   unencrypted branch of `A03` has its own callback and no integrity gate at all;
+   it is not the path a crypt15 file takes.)
+3. **A wrong seal is compatible with the key being accepted**, because the two
+   are checked by different code in different places. That is why nine attempts
+   read as "format accepted, import broken".
+
+The local digest and the Drive digest are **different functions**: local is
+`FXU.A05(file, md5, file.length() - 16)`; the Drive upload checksum is
+`FXU.A05(file, md5, file.length())` over the **whole** file. The earlier reading
+"md5 is a Google-Drive-only concern" is **refuted**.
+
+### The corpus
+
+Measured on 2026-11-06 over all 24 crypt14/crypt15 containers in the project's
+local corpus, keylessly (`md5(file[:-16])` vs `file[-16:]`):
+
+| Files | Seal verifies |
 |---|---|
-| 7 app-written backups (both crypt14 **and** crypt15, three writer builds) | **7 / 7 match** |
-| 9 backups produced by the merge tooling | **0 / 9 match** |
+| App-written backups — 6 crypt14 + 5 crypt15, across several writer builds | **11 / 11 verify** |
+| Containers this project's encryptors wrote | **0 / 12 verify** |
 
-It holds on a crypt14 file with a 196-byte header and even on a file the current
-key cannot decrypt — confirming the field is outside the encryption entirely.
+The 12 failures split into exactly the two predicted shapes: **8** store 16 zero
+bytes (the encryptors' default), and **4** store a *donor's* trailer that does not
+match their own modified payload — the stapled-trailer "recipe" caught in the
+act. It holds on a crypt14 file with a 196-byte header and on a file the current
+key cannot decrypt, confirming the field sits outside the encryption entirely.
 
-**Proven by construction, not just by correlation.** Taking a genuine backup,
-decrypting it to its compressed stream, then re-encrypting *that same stream*
-under the file's own IV and header reproduces the ciphertext, the GCM tag **and
-the final 16 bytes** — `sha256(rebuilt) == sha256(original)`. Verified on two
-independent controls: a 4.5 MB backup and the 288 MB backup written by build
-**2.26.42.74** itself.
+A thirteenth project-written container, built on 2026-11-06 by a sealed builder
+that computes the digest, **does verify** — so the seal is reproducible in
+practice, not just in theory. That file has never been staged to a phone.
 
-Three things follow:
+### What the reproduction experiment does and does not prove
 
-1. **The container writer was always correct.** Header layout, IV placement,
-   AES-256-GCM and the tag all reproduce bit-for-bit. The checksum was the only
-   container-level defect.
-2. **No AAD is used.** The GCM tag reproduces identically without any associated
-   data, so the header is *not* covered by the authentication tag. This is exactly
-   why a wrong checksum is compatible with the key being accepted — the two are
-   checked by different things, in different places.
-3. **Compression need not match.** WhatsApp's deflate implementation is not stock
-   zlib (its stream beats stock level 9), so byte-identical compression is not
-   reproducible — and does not need to be. Any valid deflate stream inflates to
-   identical bytes.
+Taking a genuine backup, decrypting it to its compressed stream, then
+re-encrypting *that same stream* under the file's own IV and header reproduces
+the ciphertext, the GCM tag **and** the final 16 bytes, giving
+`sha256(rebuilt) == sha256(original)` on both controls (a 4.5 MB file and the
+288 MB file written by build 2.26.42.74 itself).
+
+**This document previously over-read that result as "the container writer was
+always correct". That claim is withdrawn.** Two of its three legs are
+tautological: AES-GCM is CTR-mode underneath, so encrypting a decryption is the
+identity for *any* key and IV, and the experiment *copies* the donor header
+rather than rebuilding it. Corrupting the IV, the first file byte, or the first
+ciphertext byte still reported "identical". What the experiment does establish:
+
+1. **No AAD is used.** The GCM tag reproduces with no associated data; feeding
+   the header in as AAD would change it. The tag sits at `file[-32:-16]`, the
+   seal at `file[-16:]`, and the footer is excluded from the cipher input by a
+   bounded stream that returns `-1` past `length - 16`.
+2. **The seal formula is the right formula**, corroborated independently by the
+   11/11 corpus result above.
 
 ### Why nine attempts never caught it
 
 The merge tooling appended **16 zero bytes** instead of a checksum. The only
-verification in place was a decrypt round-trip, and that decryptor treats the tail
-as a 32-byte footer, slicing the GCM tag from `[-32:-16]` — it **never reads the
-final 16 bytes at all**. The check was structurally blind to the single field that
-was wrong, which is why the defect survived nine attempts and a passing round-trip
-test.
+verification in place was a decrypt round-trip, and that decryptor treats the
+tail as a 32-byte footer, slicing the GCM tag from `[-32:-16]` — it **never reads
+the final 16 bytes at all**. The check was structurally blind to the single field
+that was wrong, which is why the defect survived nine attempts and a passing
+round-trip test.
 
-The lesson generalises: a round-trip through your own reader cannot detect a field
-your own reader ignores. Validate against the *foreign* producer's output, not
-against yourself.
+The lesson generalises: **a round-trip through your own reader cannot detect a
+field your own reader ignores.** Validate against the foreign producer's output,
+not against yourself.
 
-### Known defect in this repository
+### Status of this repository's own writer
 
-`Decryptor.encrypt_crypt15()` still defaults `trailer` to 16 zero bytes and its
-docstring still describes copying a donor's trailer. Both are now known-wrong per
-the above. The correct behaviour is to compute `md5(header + ciphertext + tag)`
-and append that. This is **not yet fixed in code** — the fix needs accompanying
-tests to hold the 100% line+branch gate, and a deliberately-broken-checksum
-negative control. Until it lands, treat `encrypt_crypt15()` output as producing an
-**invalid container** unless you compute and append the checksum yourself.
+For most of this project's history `Decryptor.encrypt_crypt15()` appended **16
+zero bytes** and its docstring described preserving a donor's trailer — the same
+mistake the campaign's own encryptors made, which is why none of the 12
+project-written containers in the corpus above is well-formed.
+
+Measured in the working tree on **2026-11-06**, that is no longer what it does:
+the final 16 bytes are computed, an all-zero trailer passed in explicitly is
+**refused** with an explanatory error, and building a deliberately-broken file
+for negative testing requires an explicit `allow_broken_seal=True`. The module
+also exposes `compute_seal()` and `verify_seal()`, both keyless.
+
+Do not take that on trust. The whole point of this section is that a writer's own
+round-trip could not see the defect, so check the bytes:
+
+```bash
+python -I -X utf8 -c "import sys, hashlib; sys.path.insert(0,'.'); \
+from Utility.decryptor import Decryptor; \
+out = Decryptor().encrypt_crypt15(b'x'*64, '00'*32); \
+print('stored  =', out[-16:].hex()); \
+print('correct =', hashlib.md5(out[:-16]).hexdigest())"
+# The two lines must match.  16 zeros, or any mismatch, means the output is an
+# INVALID container that WhatsApp's importer will reject before decrypting it.
+```
+
+A verifying seal is **necessary, not sufficient**: it buys passage through one
+`if`, and nothing more (§9). It does not make a merged archive restorable, and it
+does not touch the payload defects in §5a.
+
+---
+
+## 3b. Hypothesis status — settled, so it is not re-litigated
+
+Nine attempts generated a lot of theories. These are their measured dispositions
+as of 2026-11-06. A line marked ELIMINATED or REFUTED should not be retried
+without new evidence that overturns the measurement named beside it.
+
+| Hypothesis | Status | How it was settled |
+|---|---|---|
+| The final 16 bytes are a computed `md5` the importer checks | **CONFIRMED** | 11/11 app-written files verify, 0/12 ours; the check and the `if` with no `else` read out of the app's own code (§3a) |
+| "zlib level 1 (`78 01`) is required" | **ELIMINATED** | The app's own writer picks level by file size (`AbstractC3101HAh:302`); it emits both `78 01` and `78 da`; `FLEVEL` is informational |
+| Chunked / segmented ciphertext | **ELIMINATED** | The importer wraps one bounded stream in one `InflaterInputStream`; no segmenting exists in the path |
+| A ZIP / multi-file fallback on mismatch | **ELIMINATED** | The gate returns before any stream is wrapped, and msgstore uses `InflaterInputStream`, never `ZipInputStream` |
+| "The md5 is a Google-Drive-only checksum" | **REFUTED** | The local importer has its own md5 over `length - 16`; Drive's is over the whole file. Two different digests |
+| A hardcoded 137- or 196-byte header length | **ELIMINATED** | Varint-delimited protobuf parse; zero hits for those constants in the backup classes |
+| "An importer gate on file provenance" | **SUPERSEDED** | It is a checksum, not a provenance test. See Fact 3 |
+| Duplicate `jid.raw_string` rows cause the loop | **ELIMINATED as the cause, CONFIRMED as a real defect** | The `CREATE UNIQUE INDEX` failure is caught per index and logged; the result is a silently **de-indexed** database, not a hang — and it is all downstream of a gate our files never passed (§5a) |
+| A zero progress denominator throwing | **REFUTED** | Float division; a zero denominator yields NaN/Inf, never an exception |
+| In-process retry burning ~190 CPU-minutes | **REFUTED quantitatively** | The restore path does exactly 2 attempts per file, 1 MD5 pass each — ~2,600× short of the observed CPU |
+| What *does* explain a silent never-ending spinner | **MEASURED CANDIDATE** | The `A0M` latch in `AbstractC0958GAr.A0j()`: for a failure code in `{0,3,4,5,6}` it runs `if (A0M.getAndSet(true)) { Log("…aborting this attempt"); return; }` at :60-63 — and that `return` precedes both `A5V()` (:89) and `h2y2.A01(result)` (:91), the only writer of the user-visible error stage. So a second failed attempt produces no dialog, no toast, no state change: an indeterminate spinner forever |
+| What burns the ~190 CPU-minutes | **UNEXPLAINED** | Nothing in the restore path accounts for the magnitude. Probably a process outside it. One `logcat` of a failing attempt would close this |
+| Why attempt 6's candidates had their **key rejected** | **UNEXPLAINED** | Not the zlib level; and a wrong seal is measured to stall after key acceptance, not to reject it. Some other defect in those files. See §4 row 6 |
+
+Note the honest shape of this table: the seal explains the key being accepted,
+the absent percentage, the never-finishing import and the absence of an error
+dialog. It does **not** explain the CPU burn or the kilobyte-per-minute writes. A
+wrong seal predicts a *fast, quiet* failure; what was watched was a *slow, quiet*
+one. A second independent defect may exist. That gap is live.
 
 ---
 
 ## 4. What was tried
 
-The full chronology, so that no one repeats it:
+The full chronology, so that no one repeats it. The "why" column is written with
+the benefit of §3a — at the time, none of it was known.
 
-| # | Approach | Outcome |
-|---|---|---|
-| 1 | Plain restore of a merged archive, first attempt | No restore prompt at all — the app's storage permissions were off. Fixed; not a format problem |
-| 2 | Automated registration drive | Succeeded, but revealed that number fields on some OEM registration screens silently drop programmatic input (`input text`, key events, alternative IMEs) — physical typing required |
-| 3 | Manual key entry by hand into the 16-box key screen | Garbled across the boxes; "incorrect key" twice. **Not** a format problem — a transcription problem |
-| 4 | Scripted key entry (type into box 0, dump-verify all 16 boxes, then confirm) | **Key accepted.** Import then ran 13.5 h without completing → the loop (Fact 2) |
-| 5 | **Control:** staged a backup the app had itself produced | **Restored perfectly** (~243 MB in ~90 s). Proved the difference is the file's provenance/format, not the key, device, or procedure |
-| 6 | Earlier merged candidates re-tried on the newer build | **Key rejected** on 2.26.42 — this is what led to root-causing the acceptance recipe |
-| 7 | Acceptance recipe applied (zlib level 1 + original 16-byte trailer) | **Key accepted again** — and the importer looped identically. Several candidate files, same result |
-| 8 | Archive rebuilt on the phone's **own native schema**, merged rows added to it | Key accepted; **loops identically**. This is the attempt that eliminated "schema mismatch" as the cause and produced the importer-gate conclusion |
-| 9 | Fallback: staged the phone's own app-made backup, accepted the data gap | Restored; phone working. See §7 |
+| # | Approach | Outcome | Known now |
+|---|---|---|---|
+| 1 | Plain restore of a merged archive, first attempt | No restore prompt at all — the app's storage permissions were off | Fixed; never a format problem |
+| 2 | Automated registration drive | Succeeded, but revealed that number fields on some OEM registration screens silently drop programmatic input (`input text`, key events, alternative IMEs) — physical typing required | Unrelated to the file |
+| 3 | Manual key entry by hand into the 16-box key screen | Garbled across the boxes; "incorrect key" twice | A transcription problem, not a format one |
+| 4 | Scripted key entry (type into box 0, dump-verify all 16 boxes, then confirm) | **Key accepted.** Import then ran 13.5 h without completing | Seal was 16 zero bytes → integrity gate failed → nothing decrypted, no percentage |
+| 5 | **Control:** staged a backup the app had itself produced | **Restored perfectly** (~243 MB in ~90 s) | Its seal verified; it took the `if` |
+| 6 | Earlier merged candidates re-tried on the newer build | **Key rejected** on 2.26.42 | **Still unexplained.** Not the zlib level, and a wrong seal is measured to stall *after* the key is accepted — so these candidates carried some other defect. An open thread, not a closed one |
+| 7 | "Acceptance recipe" applied (zlib level 1 + a donor's 16-byte trailer) | **Key accepted again** — importer looped identically | The donor trailer did not match the modified payload, so the seal was still wrong. Four such files are in the corpus and all 4 fail the keyless check |
+| 8 | Archive rebuilt on the phone's **own native schema**, merged rows added | Key accepted; **loops identically** | Also sealed with zeros. This attempt eliminated "schema mismatch" but could not see the container defect |
+| 9 | Fallback: staged the phone's own app-made backup, accepted the data gap | Restored; phone working. See §7 | The outcome the project is built around |
 
 Things tried in support of the above that are worth knowing: forcing the app to
 stay foregrounded and whitelisting it from battery optimisation prevented the OS
@@ -236,8 +370,230 @@ adb shell df /data
 | Progress percentage in the UI | shown and advancing | **never appears** |
 | Completion | minutes | never |
 
-(These are read-only `adb shell df` observations. Nothing in this repository
-writes to a device.)
+The missing percentage is now a *diagnostic*, not a mystery: the only progress
+callback on the encrypted path sits behind the integrity gate (§3a), so "no
+number at all" is the signature of a container the app rejected. A restore that
+shows a number has, by construction, passed the seal check.
+
+One `logcat` filtered on `MessageStoreBackupUtils|BackupFooter|restore>` during a
+failing attempt would distinguish a seal failure from a jid-suffix mismatch and
+show whether the `A0M` latch fired. That has not been captured yet.
+
+(These are read-only `adb shell` observations. Nothing in this repository writes
+to a device.)
+
+---
+
+## 5a. Payload reliability — what a correct container does not fix
+
+Everything in this section is **downstream of the integrity gate**, so none of it
+caused the loop. All of it matters the moment a container is well-formed, because
+these defects do not announce themselves: WhatsApp's importer swallows them and
+carries on.
+
+### Why a duplicate `jid.raw_string` fails silently
+
+WhatsApp's restore engine rebuilds its indexes after ingest. The only
+`raw_string` index DDL in the entire APK is **unique** — read verbatim out of
+`classes.dex`'s own string table:
+
+```sql
+CREATE UNIQUE INDEX IF NOT EXISTS jid_raw_string_index
+        ON jid (raw_string)
+```
+
+There is no table-level `UNIQUE` and no `sqlite_autoindex_*` on that column, so
+uniqueness rests on that one index. When a payload carries duplicate
+`raw_string` values the `CREATE` raises `SQLiteConstraintException` — and the
+importer **catches it per index and logs it**. The restore continues. You get a
+database that is *silently de-indexed* on its busiest lookup column, flagged only
+by an internal `MessagesDBHelper_RestoredIndexesPending=1` preference that the
+app retries on a later database open. No error, no dialog, no row loss — just a
+store that is subtly slower and whose uniqueness invariant no longer holds.
+
+This is the kind of defect worth understanding before a restore rather than after:
+it is invisible from the UI and it is not what a failure looks like.
+
+### The pre-flight validator
+
+`Reconciler.preflight()` runs the checks listed below against a target store and
+returns a `PreflightReport`. It is **opt-in**: nothing calls it for you — not
+`reconcile`, not `verify`, and there is no CLI subcommand for it.
+
+```python
+from Utility.reconciler import Reconciler
+
+rec = Reconciler("a-copy-of-your-store.db")   # see the caution below
+report = rec.preflight()
+print(report.restorable, report.blockers, report.defects, report.not_checked)
+rec.close()
+```
+
+> **Caution, measured 2026-11-06: `preflight()` only reads, but constructing a
+> `Reconciler` writes.** The constructor creates its merge indexes on the target,
+> so the file's bytes change even if you only intended to inspect it — verified
+> by hashing a store before and after `Reconciler(path)` + `preflight()`. Point
+> it at a **copy**, never at an archive you are treating as a file of record. If
+> you want a genuinely read-only look, run the SQL below against
+> `file:…?mode=ro` yourself.
+
+Its design is the part worth copying, because it is what makes it trustworthy:
+
+- **Three severities, never conflated.** `blocker` = a state the app's own
+  importer cannot express (a `UNIQUE` index rejects it). `defect` = imports fine
+  but diverges from what WhatsApp's writer produces. `not-checked` = the target
+  lacks the table or column the check reads, reported as such rather than folded
+  into a silent pass.
+- **`report.restorable` is `True` only when every blocker check *ran* and found
+  nothing.** A blocker that could not run fails it exactly like a finding does.
+  It is deliberately not called `ok`: zero blockers is not a prediction that a
+  restore will succeed.
+- **It is silent on every native-normal state** (the do-not-fix list below),
+  pinned by `tests/test_reconciler_repair.py::test_preflight_is_silent_on_every_native_normal_state`,
+  which builds a store exhibiting all of them and asserts the report comes back
+  empty. Run just that one if you ever add a check:
+  `python -I -X utf8 -m pytest tests/test_reconciler_repair.py -k native_normal -q`.
+
+The checks, in report order:
+
+| Code | Severity | Auto-repair flag |
+|---|---|---|
+| `jid_raw_string_duplicates` | **blocker** | `dedupe_jids` |
+| `chat_jid_row_id_duplicates` | **blocker** | — (WhatsApp's `chat.jid_row_id` is `INTEGER UNIQUE`; this module's own bootstrap DDL omits it, which is how a store built here can reach a state the app's schema forbids) |
+| `message_media_impossible` | defect | `drop_impossible_media` |
+| `message_status_inbound_transient` | defect | `normalise_inbound_status` |
+| `jid_server_out_of_vocabulary` | defect | `prune_out_of_vocabulary_jids` |
+| `message_sort_id_zero` | defect | `renumber_zero_sort_ids` |
+| `message_receipt_server_timestamp_null` | defect | `backfill_receipt_server_timestamp` |
+| `jid_raw_string_blank` | defect | — |
+| `message_media_null_in_populated_column` | defect | `backfill_media_sentinels` |
+
+`Reconciler.repair(RepairOptions…)` applies the named repairs and returns a
+`RepairReport`. Repairing is a **write** to the target, so work on a copy.
+
+Observed behaviour on two throwaway synthetic stores (2026-11-06): a clean store
+reports `restorable=True` with zero findings; a store seeded with one duplicate
+`raw_string` plus one row of each defect class reports `restorable=False`, 1
+blocker and 5 defects, each code firing once. A validator nobody has watched
+reject something is not a validator.
+
+### The queries, and the native baseline that justifies each one
+
+A merged store should be checked against its **native** counterpart, not against
+intuition. These are the checks that found real defects; each is one SQL query
+against a plaintext store, and the "native" column is what a phone-written store
+measures (603,486 messages, measured 2026-11-06).
+
+Both columns below were produced by running the query against a plaintext store
+opened read-only: **native** = the phone's own decrypted store (603,486
+messages), **merged** = a store built by this tooling on its native-schema base
+(615,235 messages). A second merged lineage (615,676 messages) is quoted where it
+differs.
+
+| Check | Native | Merged | Verdict |
+|---|---|---|---|
+| `SELECT COUNT(*) FROM (SELECT raw_string FROM jid GROUP BY raw_string HAVING COUNT(*)>1)` | **0** | **48** (137 in the other lineage) | **Real defect** |
+| `SELECT COUNT(*) FROM message_media mm JOIN message m ON m._id=mm.message_row_id WHERE m.message_type IN (0,4,5,7)` — types that never natively carry media | **0** | **4,531** (same in both lineages) | **Real defect** |
+| `SELECT COUNT(*) FROM message WHERE status=1 AND from_me=0` | **0** of 603,486 | **3,348** (3,414) | **Real defect** — a transient *outbound* state on inbound rows |
+| `SELECT COUNT(*) FROM jid WHERE server='lid.status'` | **0** (11 distinct `server` values) | **15** (12 distinct) | **Real defect** — outside the native vocabulary |
+| `SELECT COUNT(*) FROM message WHERE sort_id=0` | **1** — the `_id=1` sentinel every native file carries | **1** after the scrub; **4,503** in the un-scrubbed lineage | **Real defect** when > 1 |
+| `SELECT COUNT(*) FROM message WHERE receipt_server_timestamp IS NULL` | **0** of 603,486; the native sentinel is **-1**, not 0 (536,749 rows carry it) | **11,749** (15,061) | **Real defect** — NULL where WhatsApp's writer uses a sentinel |
+
+Repair cost is not the headline number, and two figures that look contradictory
+are answers to two different questions. Both were re-measured read-only on
+`msgstore-v5-native-base.db` (726,773,760 B, 431,199 `jid` rows, 615,235
+`message` rows) on 2026-11-06:
+
+| Question | Count |
+|---|---|
+| duplicate `raw_string` groups | **48** |
+| surplus `jid` rows (every group member but the lowest `_id`) | **48** |
+| `message` rows whose sender is **any** member of a duplicated group | **18,588** |
+| `message` rows whose sender is a **surplus** row, i.e. what must be re-pointed | **1,890** |
+| `chat` rows whose `jid_row_id` is a surplus row | **48** |
+| total referrer updates the repair performs | **1,938** |
+
+So 18,588 is the blast radius of the duplication and 1,890 is the repair cost;
+neither refutes the other. The repair was then **run** on a copy of that file
+and measured: 48/48 groups collapsed, 48 `jid` rows removed, 1,938 referrers
+updated across **112** discovered pointer columns, 0 groups skipped, 615,235
+`message` rows before and after, and afterwards **0** pointers at a removed row
+and **0** pointers resolving to no `jid` row (excluding WhatsApp's own `0` /
+`-1` "no jid" sentinels). The app's own
+`CREATE UNIQUE INDEX jid_raw_string_index` went from `IntegrityError` to
+accepted, as did `jid_key_new_index`. The campaign's earlier note that a naive
+"delete the duplicates" pass leaves 10 behind refers to the second index, below.
+
+**A second unique index exists, and a validator that checks only `raw_string`
+reports a false green.** The APK declares `jid_key_new_index` UNIQUE over
+(`user`, `server`, `agent`, `device`, `type`). Measured on the same file: **10**
+duplicate 5-tuple groups against 48 `raw_string` groups, and that DDL is
+rejected on the un-repaired payload. On this payload all 10 are also
+`raw_string` duplicates, so the de-duplication clears both — but that is a
+property of this file, not a guarantee. A 5-tuple duplicate carrying *distinct*
+`raw_string`s is two different contacts by the app's other key, and
+`Reconciler.preflight()` reports it as a blocker with **no** automatic repair
+rather than merging them silently.
+
+### The do-not-fix list
+
+These states look alarming and are **native-normal** — a phone-written store has
+them too, in the same shapes. Re-measured side by side for this document on
+2026-11-06:
+
+| State | Native | Merged | Why it is not a defect |
+|---|---|---|---|
+| Orphan messages whose `chat_row_id` resolves to no chat | 12,233 | 12,233 | **Identical in both.** WhatsApp ships them |
+| `received_timestamp = 0` | 88,684 | 88,685 (v5 lineage; the 615,676-message `24-reconciled-store` lineage measures 88,888) | Native's own value for most rows |
+| `sort_id = 0` on the `_id=1` sentinel row | 1 | 1 | The sentinel is supposed to be there |
+
+```sql
+-- the two queries behind the first two rows
+SELECT COUNT(*) FROM message m LEFT JOIN chat c ON c._id = m.chat_row_id
+ WHERE c._id IS NULL;
+SELECT COUNT(*) FROM message WHERE received_timestamp = 0;
+```
+
+Also on the do-not-fix list, recorded in the campaign's measurement log and
+**not** re-measured for this document: 1,727 orphan `receipt_user` rows, 7,704
+`_id` gap groups, 4,996 `sort_id`-vs-`timestamp` inversions, 1,498 future
+timestamps, and 93.8% NULL `last_message_sort_id` —
+all of them in the **native** store. (One caution on that list: "future
+timestamps" depends on the cutoff you pick. With "later than now" as the
+definition both stores measure 0, so re-derive the definition before you act on
+the number.)
+
+Two more entries were on that list with percentages whose **denominator** was
+not stated, which made them look wrong when re-measured. Both were re-derived
+read-only on `msgstore-v5-native-base.db` on 2026-11-06:
+
+| State | Measured | Note |
+|---|---|---|
+| `message_details` coverage | **396,795** rows | 64.49% against this store's 615,235 `message` rows; 65.75% against the 603,486 *native* row count the campaign log used. The numerator is the same number — only the denominator moved, which is why "65.7%" and "64.5%" are both defensible and neither is a defect |
+| `jid` rows with no `jid_map` entry | **417,849** of 431,199 | The campaign log's "417,716 of 431,134" names a different lineage (the phone's own live-pulled `honor-live-msgstore.db`, whose `jid` table is 65 rows smaller), so the two are not comparable row-for-row — **and the logged numerator is itself wrong**: that store re-measures read-only as **417,784** of 431,134, not 417,716. Both figures were re-derived on 2026-11-06 with a `?mode=ro` connection; prefer these over the campaign log |
+
+**This list is load-bearing.** A validator that flags native-normal states is
+worse than no validator: it trains you to ignore it, and then it misses the 48
+duplicates that genuinely de-index your database. If you add a payload check,
+**measure the native store first and only flag what native does not do** — and
+publish both numbers, as above, so the next person can falsify yours.
+
+### What this repository ships today
+
+Be precise about the boundary:
+
+- `Reconciler.preflight()` and `Reconciler.repair()` **exist** as library calls,
+  with the severities and repairs listed above.
+- **No CLI subcommand runs them** — the CLI still has exactly six parsers — and
+  **nothing runs them automatically.** A `reconcile` that merges a defective
+  payload reports success, and a `verify` PASS says nothing about any of this: it
+  compares identity pairs only
+  ([architecture.md §4](architecture.md#4-guarantee-1--the-zero-loss-proof)).
+- The container seal is a separate concern, handled in `Utility/decryptor.py`
+  (§3a). A store can be preflight-clean and still sit in a malformed container,
+  or be perfectly sealed and full of defects. Check both.
+- Neither one makes a merged archive restorable. Nothing in this repository
+  stages a file to a device.
 
 ---
 
@@ -247,11 +603,11 @@ Be clear about the surface, because the gap between "there is a function" and
 "there is a feature" is exactly where false claims come from:
 
 - `Utility/decryptor.py` provides **`encrypt_crypt15()`** — a library function
-  that produces a correctly-formatted, key-acceptable crypt15 file. It is tested
-  for round-trip correctness (encrypt → decrypt → identical bytes) and for the
-  recipe's byte-level requirements.
-- **There is no `wv.py encrypt` subcommand.** The CLI has exactly six:
-  `acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `view`.
+  that produces a key-acceptable crypt15 file, plus the keyless `compute_seal()`
+  and `verify_seal()` helpers (§3a). A file it writes is *well-formed*. That is
+  not the same as *restorable*, and nothing here has restored one.
+- **There is no `wv.py encrypt` subcommand** — verified: the CLI has exactly six
+  parsers (`acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `view`).
 - **There is no restore, push, or write-to-device command anywhere**, and none is
   planned while §2 stands. Nothing in this project modifies a connected phone.
 
@@ -285,34 +641,41 @@ pushed onto the phone would not be.
 
 ---
 
-## 8. Open leads (all untested)
+## 8. Open leads
 
-Listed so the next person starts ahead, not so anyone thinks a fix exists. **None
-of these has been tried. Each may simply not work.**
+Listed so the next person starts ahead, not so anyone thinks a fix exists.
 
-- **An older WhatsApp build.** The gate was observed on 2.26.42; an earlier build
-  (2.26.40 or below) may import synthetic files, after which the phone's native
-  device-transfer feature could carry the result forward. Unverified — and
-  side-loading an old build has its own risks.
+- **A correctly computed container seal.** This is the leading lead and it has
+  **never been tested on a device.** Every one of the nine attempts staged a file
+  whose final 16 bytes were wrong — zeros, or a donor's checksum against a changed
+  payload (§3a). So the earlier claim that "it is not the trailer" was never
+  actually established: the trailer was never once correct. Calibrated honestly,
+  see §9.
+
+  Before anyone tries it: **a restore attempt is not a cheap experiment.** It
+  means reinstalling WhatsApp and re-verifying the number, which deregisters
+  whatever device currently holds the account — so a failed attempt can cost you
+  the working history you still have. Keep a verified app-written backup
+  (`verify_seal` → `True`) as the rollback *before* staging anything, and the
+  first file to try is not the merged archive: re-wrap the phone's own current
+  database with a correct seal, so success risks no data and failure is
+  unambiguously the container's fault.
+- **One `logcat` of a failing attempt**, filtered on
+  `MessageStoreBackupUtils|BackupFooter|restore>`. Free, read-only, and it would
+  separate a seal failure from a jid-suffix mismatch, show whether the `A0M`
+  latch fires, and tell us whether the stage-27 re-entry path is involved. This
+  is the cheapest open lead by a wide margin.
+- **The unexplained ~190 CPU-minutes** (§3b). Not accounted for by any
+  hypothesis, including the seal. Until it has an owner, no fix should be
+  described as a cure.
+- **An older WhatsApp build.** The behaviour was observed on 2.26.42; an earlier
+  build may import differently, after which the phone's native device-transfer
+  feature could carry the result forward. Unverified — and side-loading an old
+  build has its own risks.
 - **Device-to-device transfer** instead of backup restore, which uses a different
   ingestion path. Unverified.
-- **A correctly computed container checksum.** This is now the leading lead and it
-  has **never been tested on a device**. Every one of the nine attempts staged a
-  file whose final 16 bytes were wrong — zeros, or a donor's checksum against a
-  changed payload (§3a). So the earlier claim that "it is not the trailer" was
-  never actually established: the trailer was never once correct. A rebuild with a
-  computed checksum is the obvious next experiment. Calibrated honestly:
-  **necessary for a well-formed file ~85–92%; sufficient to make the import
-  complete ~40–60%.** The one published precedent suggests a correct checksum
-  *relocates* the stall (0% → 24%) rather than ending it.
-- **Whatever else 2.26.42 checks that distinguishes an app-made file.** It is not
-  the key, not the compression level, and not the schema. It might be a signature,
-  a counter, a server-side attestation, or row-level content. Note the ~190
-  CPU-minutes burned while writing ~6 MB is **still unexplained by every
-  hypothesis**, including the checksum one — which is the strongest single reason
-  not to treat any fix as a guaranteed cure.
-- **Future builds** may behave differently in either direction, including removing
-  a path that currently works.
+- **Future builds** may behave differently in either direction, including
+  removing a path that currently works.
 
 If you investigate any of these, **report what you measured, including the
 negative results.** A negative result here is worth as much as a positive one.
@@ -321,19 +684,34 @@ negative results.** A negative result here is worth as much as a positive one.
 
 ## 9. Scope of these claims
 
-In the interest of not overstating the *negative* either:
+In the interest of not overstating the negative either:
 
-- All observations come from **one** restore campaign, on **two** Android
-  handsets, against WhatsApp Android build **2.26.42** (with earlier attempts on
-  the build that preceded it), in October–November 2026.
+- Device observations come from **one** restore campaign, on **two** Android
+  handsets, against WhatsApp Android build **2.26.42**, in October–November 2026.
+  The code analysis is of **2.26.42.74**, read from the APK on the owner's own
+  handset on 6 November 2026.
 - They are **not** a proof about every build, every OEM, iOS, or WhatsApp
-  Business. They are a well-documented reproducible failure on the build that was
-  current at the time.
-- Confidence that synthetic-archive restore does not work on **2.26.42**:
-  very high (~95%) — nine attempts, a working control case, and the failure
-  reproducing across every candidate including a native-schema build.
-- Confidence that **no** build or path exists where it could work: **low.** That
-  is an open question, which is why §8 exists.
+  Business.
+- Confidence that **every container this project wrote before 2026-11-06 is
+  malformed**: **measured, not estimated** — 0 of 12 pass the keyless seal check,
+  while 11 of 11 app-written files pass it. That is the one claim here with no
+  estimate in it at all.
+- Confidence that a **correctly sealed** file gets past the integrity gate and
+  shows a progress percentage: **~75–85%.** The gate is a single `if` on one
+  string comparison; 11/11 app-written controls pass it and 12/12 of ours fail
+  it; and the check is payload-independent. The residual: the jid-suffix leg,
+  whatever rejected attempt 6's key (§4 row 6 — still unexplained), and anything
+  a static read of the code missed.
+- Confidence that such a file then **runs to completion**: **~55–70%** — and the
+  reason it is lower is the important part. Everything past the gate is code our
+  files have never reached: a `PRAGMA integrity_check` that **deletes** the file
+  on non-index errors, the reindex pass, `verifyBackup`. Add the payload defects
+  in §5a, which will silently de-index a merged store, and "passes the gate" is
+  simply a weaker claim than "finishes".
+- Confidence that synthetic-archive restore is **impossible** on this build:
+  **low, and lower than it was.** The hypothesis that the importer binds to
+  app-written state nobody can reproduce is measurably false. But no restore has
+  succeeded, so "unsolved" remains the status, not "solved".
 
 ---
 
@@ -343,7 +721,19 @@ In the interest of not overstating the *negative* either:
 that says or implies a synthetic, merged, or re-encrypted archive can be restored
 to a phone.**
 
-It cannot, as far as anyone here has been able to measure. If you find otherwise,
-the burden is a reproducible demonstration — the build number, the exact file, the
-telemetry from §5 showing MB/s growth, and a completed restore — not an
-inference from the key being accepted.
+It cannot, as far as anyone here has been able to measure. Understanding *why* a
+file was rejected is not the same as having restored one. If you find otherwise,
+the burden is a reproducible demonstration — the build number, the exact file,
+the telemetry from §5 showing MB/s growth, and a completed restore — not an
+inference from the key being accepted, and not an inference from a seal that
+verifies.
+
+Two corollaries, both earned the hard way:
+
+- **Do not validate a writer with its own reader.** Nine attempts passed a
+  round-trip test that structurally could not read the broken field (§3a). A new
+  check must be seen to **fail** on deliberately bad input before it counts as a
+  check.
+- **Do not flag what native does.** Before calling a payload state a defect,
+  measure it on a phone-written store. The do-not-fix list in §5a exists because a
+  validator that cries wolf is worse than none.

@@ -25,8 +25,24 @@ crypt15:
     header is 137 bytes: varint ``87 01`` (= 135 content bytes), then the
     fixed prefix ``08 01 1a 12 0a 10``, then the 16-byte IV at file offset
     ``[8:24]``, then a 113-byte suffix.
-    Acceptance recipe: zlib level 1 (``78 01``) + the source file's
-    original 16-byte trailer after the GCM tag.
+    The final 16 bytes are the integrity SEAL: ``md5(every preceding
+    byte)``, i.e. md5 over the length varint, the header, the ciphertext
+    and the GCM tag.  WhatsApp's own importer hex-compares that digest
+    before it decrypts anything (``X/AbstractC3101HAh.A02``), and the
+    caller's ``if`` has no ``else`` -- so a wrong seal means nothing is
+    decrypted and no progress percentage can ever appear.
+    Two earlier beliefs recorded here were REFUTED by measurement and are
+    retained only so nobody re-derives them:
+      * "zlib level 1 (``78 01``) is required" -- false.  FLEVEL is
+        informational, ``inflate`` ignores it (RFC 1950 2.2) and the
+        importer uses a bare ``InflaterInputStream``.  The app itself
+        emits ``78 da`` on a 4.5 MB backup and ``78 01`` on a 288 MB one.
+      * "the source file's original 16-byte trailer must be preserved
+        verbatim" -- false, and actively harmful: copying a donor's
+        trailer produces a file whose seal is wrong, which is one of the
+        two defects that cost this campaign nine attempts (4 of 7
+        project-written files carried an all-zero seal, 3 carried a
+        donor's).  The trailer is COMPUTED from the finished bytes.
 
 crypt14:
     header is 196 bytes: varint ``c2 01`` (= 194 content bytes) then
@@ -137,10 +153,12 @@ def _build_crypt15_header() -> bytes:
 
 SYNTHETIC_CRYPT15_HEADER = _build_crypt15_header()
 
-#: Stand-in for the 16 bytes that follow the GCM tag in a real crypt15.
-#: The acceptance recipe requires the *original* file's trailer to be
-#: preserved verbatim; the tests only assert that round-trip preservation,
-#: so any fixed 16 bytes prove the behaviour.
+#: Stand-in for the 16 bytes that follow the GCM tag in a real crypt15 --
+#: a DELIBERATELY WRONG seal, used only to build files the importer is meant
+#: to reject.  It is not "the trailer to preserve": preserving a trailer that
+#: is not ``md5(file[:-16])`` is the defect, not the recipe.  Every call site
+#: therefore has to pass ``allow_broken_seal=True`` to use it, and
+#: ``Decryptor.encrypt_crypt15`` refuses it otherwise.
 SYNTHETIC_CRYPT15_TRAILER = bytes(range(0x10, 0x20))
 
 

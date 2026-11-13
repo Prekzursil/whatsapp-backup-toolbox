@@ -2,6 +2,25 @@
 
 The complete record of the long attempt: from the first phone tap to the working phone.
 
+> **CORRECTION 2026-11-06 — read before reusing anything in §5.** Two of this
+> chronicle's "key technical discoveries" were refuted by measuring WhatsApp
+> 2.26.42.74's own code and the local backup corpus:
+>
+> - §5.1 (the "acceptance recipe": zlib level 1 + the original's 16-byte
+>   trailer) is **wrong on both halves**. The final 16 bytes are
+>   `md5(every preceding byte)` and must be **computed**, not copied; the zlib
+>   level is chosen by *file size* in WhatsApp's own writer and is never
+>   validated.
+> - §5.2 (the "importer gate on synthetic files") is **superseded**. There is a
+>   gate, but it inspects that checksum, not the file's provenance — and this
+>   project's encryptors wrote 16 zero bytes there, so 0 of 12 project-written
+>   containers could ever pass it, while 11 of 11 app-written ones do.
+>
+> The attempt-by-attempt record in §3 stands as written and is kept unedited on
+> purpose: it is the evidence for *how* a wrong inference survived nine attempts.
+> Only the two refuted claims in §5 are tagged in place. Current state of the
+> art: [../restore-reality.md](../restore-reality.md).
+
 ## 1. The estate (what everything sits on)
 
 - The consolidated archive tree — 171,709 files / 96.4 GB; all data consolidated Oct 21 (contacts, both phones, AI-chat corpus). Its location is local and deliberately not recorded here.
@@ -13,7 +32,7 @@ The complete record of the long attempt: from the first phone tap to the working
 
 | Phase | What happened |
 |---|---|
-| Corpus | Android1 (pre-iPhone era) + Android2 merged: 605,117 msgs → decrypted via E2E key `f007…3bfc` (32-byte key material, hex; proven = the real displayed key by the owner's screenshot) |
+| Corpus | Android1 (pre-iPhone era) + Android2 merged: 605,117 msgs → decrypted with the account's 64-hex E2E key (**redacted — never recorded in this repository**; it was confirmed against the key the phone displayed) |
 | iPhone merge | 7,311 msgs from ChatStorage.sqlite inserted by converter (Phase B), 16,525-msg Jul–Sep 2026 window |
 | Tail rescue | 5 post-transfer msgs (Sep 30, incl. the key transmission + IBAN) rescued from the Mate live DB → v2: 612,433 msgs |
 | v3 (scrub) | sort_id=0 poison found+fixed on all 7,316 converter rows |
@@ -42,8 +61,8 @@ The complete record of the long attempt: from the first phone tap to the working
 
 ## 5. Key technical discoveries (the reusable knowledge)
 
-1. **Crypt15 acceptance recipe on 2.26.42**: zlib **level 1** (header `78 01`) + original's 16-byte trailer after the GCM tag → key validation passes
-2. **The importer gate**: build 2.26.42 imports WhatsApp-made files but silently loops on ANY synthetic file (schema-agnostic — even native-schema bases with merged rows)
+1. ~~**Crypt15 acceptance recipe on 2.26.42**: zlib **level 1** (header `78 01`) + original's 16-byte trailer after the GCM tag → key validation passes~~ — **REFUTED 2026-11-06** (see the correction at the top). Do not reuse: the trailer is `md5(file[:-16])` and must be computed; the zlib level is size-chosen by WhatsApp's own writer and never validated.
+2. ~~**The importer gate**: build 2.26.42 imports WhatsApp-made files but silently loops on ANY synthetic file (schema-agnostic — even native-schema bases with merged rows)~~ — **SUPERSEDED 2026-11-06.** The gate is the 16-byte md5 seal (`AbstractC3101HAh.A02`/`A03`, an `if` with no `else`), not a provenance test. Our files failed it because we wrote zeros there.
 3. **Key-entry automation**: programmatic `input text` into box0 + dump-verify 16 boxes; Google autofill sheet truncates mid-box9 → complete the remainder
 4. **Number-field injection is blocked** on Honor registration screens (input text, keyevents, SwiftKey, ADBKeyboard IME-commit all silently dropped) — physical typing required
 5. **ADBKeyboard install**: `adb install --bypass-low-target-sdk-block` defeats Play Protect's old-app block
@@ -52,7 +71,7 @@ The complete record of the long attempt: from the first phone tap to the working
 
 ## 6. What remains (owner-decision queue)
 
-- Delta on phone (blocked by importer gate; paths: Mate 2.26.40 test → device-transfer, or future build)
+- Delta on phone — **re-scoped 2026-11-06.** Not "blocked by an importer gate on synthetic files": blocked on a container whose 16-byte seal was never computed, now computed but **never staged to a device**. Cheapest next steps in order: (a) one `logcat` of a failing attempt (free, read-only, closes the unexplained CPU burn); (b) a zero-delta rung — re-wrap the phone's *own* current database with a correct seal, so a failure is unambiguously ours and a success risks no data; (c) only then the merged delta, after its 48 duplicate `jid.raw_string` rows are repaired, since they would silently de-index the restored store. Any restore cycle means re-registration on the owner's number and is owner-gated.
 - Perf-knob revert (stayon/doze/thermal), ADBKeyboard removal
 - 16 GB media push, SIM2 name-swap, Drive backup scheduling
 - The viewer+merger GitHub product (see 23-repo-plan/SCOPING.md)

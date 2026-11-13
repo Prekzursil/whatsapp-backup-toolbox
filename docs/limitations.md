@@ -48,9 +48,11 @@ the media bytes do not.
 
 | Claim you might expect | Reality |
 |---|---|
-| "Restore a merged archive to a phone" | **Does not work.** Key accepted, importer loops forever on WhatsApp 2.26.42. Open problem — see [restore-reality.md](restore-reality.md) |
+| "Restore a merged archive to a phone" | **Has never worked.** Key accepted, then the importer stalls forever with no progress percentage on WhatsApp 2.26.42. Root cause measured 2026-11-06 (a 16-byte `md5` integrity seal this project wrote as zeros, enforced by an `if` with no `else` in the app's own code); the resulting fix is **untested on a device**. Still an open problem — see [restore-reality.md](restore-reality.md) |
+| "The container seal fix means restore works now" | **No.** A verifying seal is necessary, not sufficient. It buys passage through one gate; everything past that gate is code these files have never executed, and the merged payload carries its own defects ([restore-reality.md §5a](restore-reality.md)). Calibrated: ~75–85% past the gate, ~55–70% to completion — both untested on a device |
 | "Supports crypt12" | **Not in the CLI or the new decryptor.** `detect_format()` returns `unknown` and `wv.py decrypt` exits 1. A legacy vendored code path exists for the GUI fall-through and is **untested here** |
-| "Re-encrypt from the command line" | There is **no `wv.py encrypt`**. `Decryptor.encrypt_crypt15()` is a library function and a test fixture, not a CLI feature |
+| "Re-encrypt from the command line" | There is **no `wv.py encrypt`** (verified: the CLI registers exactly six subparsers). `Decryptor.encrypt_crypt15()` is a library function and a test fixture, not a CLI feature |
+| "`reconcile` or `verify` checks the merged payload for defects" | **No — not automatically, and not from the CLI.** `verify` is a set proof on `(jid, key_id)` identity pairs (§4) and `reconcile` will happily merge a defective payload and report success. A real validator exists as a **library call** — `Reconciler.preflight()`, with `blocker`/`defect`/`not-checked` severities and opt-in `Reconciler.repair()` — but nothing invokes it for you and no subcommand exposes it. See [restore-reality.md §5a](restore-reality.md) |
 | "Extracts the crypt14 key from your phone" | **No key extractor is shipped.** You must already have the 158-byte key file. Extractors install software on the phone; this project never writes to a device |
 | "Downloads your backup from Google Drive / iCloud" | **Not implemented.** You supply a local file. Nothing here talks to the network at all |
 | "Pushes media back to the phone" | Not implemented, and out of scope for the same reason as restore |
@@ -279,6 +281,57 @@ reading the current code and running the commands shown. Statements about the
 **devices** come from a single documented campaign rather than from a test matrix.
 Where that is the case, the text says so — if you find a sentence that does not,
 that is a documentation bug worth reporting.
+
+### 5.7 Merged-payload defects (measured 2026-11-06)
+
+A merged store can be `verify`-PASS and still be degraded, because the proof
+compares identity pairs and nothing else (§4). These were measured by running one
+SQL query each against a phone-written store (603,486 messages) and against
+merged stores built by this tooling. The native column is what makes them
+defects:
+
+| Defect | Native | Merged | Consequence |
+|---|---|---|---|
+| Duplicate `jid.raw_string` groups | 0 | 48 (137 in an earlier lineage) | WhatsApp's `CREATE UNIQUE INDEX … ON jid (raw_string)` fails; the importer **catches and logs** it, leaving a silently de-indexed database |
+| `message_media` rows on message types that never carry media | 0 | 4,531 | Rows no native store has |
+| `status=1 AND from_me=0` | 0 of 603,486 | 3,348 | A transient *outbound* state on inbound rows |
+| `jid.server='lid.status'` | 0 (11 distinct servers) | 15 (12) | Outside the native vocabulary |
+| `message.sort_id=0` | 1 (a sentinel every native file has) | 1 after the scrub; 4,503 un-scrubbed | Ordering poison |
+| `receipt_server_timestamp IS NULL` | 0 of 603,486 (native sentinel is **-1**) | 11,749 | NULL where the writer uses a sentinel |
+
+Two things to carry away rather than the numbers:
+
+1. **Silence is the failure mode.** None of these makes an import fail loudly.
+   The duplicate-`jid` case in particular ends in a working-looking store whose
+   uniqueness invariant is gone.
+2. **There is a do-not-fix list, and it matters as much as the defect list.**
+   12,233 orphan messages, 7,704 `_id` gap groups, 4,996 `sort_id`-vs-timestamp
+   inversions, 88,684 zero `received_timestamp`s, 93.8% NULL
+   `last_message_sort_id`, `message_details` present for 396,795 rows, and
+   417,849 of 431,199 `jid` rows with no `jid_map` entry are all
+   **native-normal** — a phone-written store has them in the same shapes.
+   Flagging them would train a user to ignore the validator that matters.
+   Attribution, held to the same standard as
+   [restore-reality.md §5a](restore-reality.md): the `jid_map` and
+   `message_details` figures were re-measured read-only on
+   `msgstore-v5-native-base.db` on 2026-11-06; the orphan and zero-receipt
+   counts were measured identical on both sides; the gap-group, inversion and
+   `last_message_sort_id` figures are **relayed from the campaign's
+   measurement log and not re-measured here**. Percentages are omitted on
+   purpose — the same `message_details` numerator reads as 64.5% or 65.7%
+   depending on whether the denominator is this store's 615,235 rows or the
+   native 603,486, and an unlabelled percentage is what made those two look
+   like a contradiction.
+
+Full treatment, with the queries and the measured native baselines:
+[restore-reality.md §5a](restore-reality.md).
+
+**Detectable, not gated.** `Reconciler.preflight()` checks all of the above (and
+`Reconciler.repair()` can fix most of them), but it is a library call that
+nothing invokes for you: no CLI subcommand exposes it, `reconcile` does not run
+it, and a merge of a defective payload still reports success. Treat a store as
+`NOT-CHECKED` until you have run it yourself —
+[restore-reality.md §5a](restore-reality.md) has the call and the severity model.
 
 ---
 

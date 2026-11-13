@@ -54,9 +54,12 @@ from Utility.decryptor import (
     CRYPT15_IV_PREFIX_SIZE,
     CRYPT15_IV_SIZE,
     CRYPT15_MIN_SIZE,
+    CRYPT15_SEAL_SIZE,
     CRYPT15_TAG_SIZE,
     CRYPT15_TRAILER_SIZE,
-    ZLIB_LEVEL_ACCEPTED,
+    ZLIB_LEVEL_DEFAULT,
+    ZLIB_LEVEL_MAX,
+    ZLIB_LEVEL_MIN,
     DecryptionFailedError,
     Decryptor,
     InvalidKeyError,
@@ -400,14 +403,27 @@ def test_format_constants_match_the_documented_wire_format():
     """
     assert CRYPT15_MIN_SIZE == 131           # exporter's floor for a crypt15
     assert CRYPT15_TAG_SIZE == 16            # AES-GCM tag
-    assert CRYPT15_TRAILER_SIZE == 16        # unauthenticated tail
-    assert CRYPT15_FOOTER_SIZE == 32         # tag + trailer
+    assert CRYPT15_TRAILER_SIZE == 16        # md5 integrity seal
+    assert CRYPT15_SEAL_SIZE == 16           # same 16 bytes, correct name
+    assert CRYPT15_FOOTER_SIZE == 32         # tag + seal
     assert CRYPT15_IV_PREFIX_SIZE == 6       # 08 01 1a 12 0a 10
     assert CRYPT15_IV_SIZE == 16
     assert CRYPT15_IV_PREFIX_SIZE == len(CRYPT15_PROTO_PREFIX)
     assert CRYPT14_KEY_FILE_SIZE == 158      # key / encrypted_backup.key
     assert CRYPT14_MIN_SIZE == 191           # lowest known data offset
-    assert ZLIB_LEVEL_ACCEPTED == 1          # acceptance recipe: magic 78 01
+    # ZLIB_LEVEL_DEFAULT is deliberately NOT pinned here: it is a cost
+    # preference, not a wire-format fact, and the old pin on 1 encoded a
+    # refuted "the stream must start 78 01" conformance rule. The format facts
+    # pinned above are what a reader may rely on; the level is a knob, and
+    # test_zlib_level_is_a_knob_not_a_conformance_rule proves it is one.
+    assert ZLIB_LEVEL_MIN <= ZLIB_LEVEL_DEFAULT <= ZLIB_LEVEL_MAX
+    # The DEFAULT VALUE is pinned, the output SHAPE is not. Those are
+    # different claims: 'the stream must start 78 01' is refuted and no
+    # test asserts it, while 'the cheap level is what we pay by default'
+    # is a deliberate cost choice on a 288 MB store and must not drift
+    # silently. Measured: with only the range assertion above, a quiet
+    # 1 -> 6 edit passed the whole suite.
+    assert ZLIB_LEVEL_DEFAULT == 1  # cost preference, NOT conformance
     assert CRYPT14_KNOWN_OFFSETS == (
         (67, 191), (67, 190), (66, 99), (67, 193),
         (67, 194), (67, 158), (67, 196),
@@ -1091,9 +1107,17 @@ def test_encrypt_crypt15_rejects_a_wrong_length_trailer(bad_trailer):
         )
 
 
-def test_encrypt_crypt15_defaults_to_a_zero_trailer():
+def test_encrypt_crypt15_defaults_to_a_computed_seal_never_zeros():
+    """Re-pointed: the old default of 16 zero bytes was the measured defect.
+
+    WhatsApp 2.26.42 compares md5(file[:-16]) against file[-16:] and does
+    not decrypt at all on a mismatch, so a zero tail is not a harmless
+    placeholder -- it closes the importer gate.  Asserted both ways round:
+    the tail is the real digest, and it is not zeros.
+    """
     blob = Decryptor().encrypt_crypt15(SQLITE_DB, SYNTH_E2E_KEY_HEX, iv=SYNTH_IV)
-    assert blob[-CRYPT15_TRAILER_SIZE:] == bytes(CRYPT15_TRAILER_SIZE)
+    assert blob[-CRYPT15_SEAL_SIZE:] != bytes(CRYPT15_SEAL_SIZE)
+    assert blob[-CRYPT15_SEAL_SIZE:] == hashlib.md5(blob[:-CRYPT15_SEAL_SIZE]).digest()
 
 
 def test_encrypt_crypt15_generated_header_has_the_documented_layout(tmp_path):
@@ -1108,10 +1132,17 @@ def test_encrypt_crypt15_generated_header_has_the_documented_layout(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# The acceptance recipe (zlib level 1 + preserved 16-byte trailer)
+# Header preservation + a FORCED (deliberately wrong) seal
+#
+# Re-pointed from "the acceptance recipe": zlib level 1 is no longer a
+# requirement (WhatsApp's own writer emits 78 da as well as 78 01) and the
+# 16-byte tail is a computed md5, not bytes to carry over from the source.
+# What survives here is the part that was real -- the header is copied
+# byte-identical apart from the IV slot -- plus proof that forcing the tail
+# now needs allow_broken_seal=True.
 # ---------------------------------------------------------------------------
 
-def test_acceptance_recipe_uses_zlib_level_1_and_preserves_the_trailer():
+def test_forced_trailer_is_honoured_and_header_is_copied_byte_identical():
     """Inspect the module's own output with independent crypto."""
     blob = Decryptor().encrypt_crypt15(
         SQLITE_DB,
@@ -1119,32 +1150,33 @@ def test_acceptance_recipe_uses_zlib_level_1_and_preserves_the_trailer():
         reference_header=SYNTH_CRYPT15_HEADER,
         trailer=SYNTH_TRAILER,
         iv=SYNTH_IV,
+        allow_broken_seal=True,  # SYNTH_TRAILER is NOT this file's md5 seal
     )
     header_len = len(SYNTH_CRYPT15_HEADER)
 
-    # Recipe step 3: header byte-identical apart from the IV slot.
+    # Header byte-identical apart from the IV slot.
     assert blob[:8] == SYNTH_CRYPT15_HEADER[:8]
     assert blob[24:header_len] == SYNTH_CRYPT15_HEADER[24:]
     assert blob[8:24] == SYNTH_IV
 
-    # Recipe step 2: the original trailer survives after the GCM tag.
-    assert blob[-CRYPT15_TRAILER_SIZE:] == SYNTH_TRAILER
+    # The forced tail is written verbatim -- and, being a forced value rather
+    # than the file's own digest, it is a BROKEN seal. That is the point of
+    # the escape hatch, and the reason it has to be asked for by name.
+    assert blob[-CRYPT15_SEAL_SIZE:] == SYNTH_TRAILER
+    assert blob[-CRYPT15_SEAL_SIZE:] != hashlib.md5(
+        blob[:-CRYPT15_SEAL_SIZE]
+    ).digest()
 
-    # Recipe step 1: the compressed stream must start 78 01.
+    # The payload still decrypts and inflates under independent crypto. No
+    # assertion on the zlib magic bytes: any level inflates, so pinning
+    # 78 01 here would re-create the refuted conformance rule.
     ciphertext = blob[header_len:-CRYPT15_FOOTER_SIZE]
     tag = blob[-CRYPT15_FOOTER_SIZE:-CRYPT15_TRAILER_SIZE]
     assert len(tag) == CRYPT15_TAG_SIZE
     compressed = AES.new(
         derive_main_key_independently(SYNTH_E2E_KEY_HEX), AES.MODE_GCM, SYNTH_IV
     ).decrypt_and_verify(ciphertext, tag)
-    assert compressed[:2] == b"\x78\x01"
-    assert compressed[:2] != b"\x78\x9c"          # level 6 is key-rejected
     assert zlib.decompress(compressed) == SQLITE_DB
-
-    # The level constant and the zlib magic really do correspond.
-    assert ZLIB_LEVEL_ACCEPTED == 1
-    assert zlib.compress(SQLITE_DB, ZLIB_LEVEL_ACCEPTED)[:2] == b"\x78\x01"
-    assert zlib.compress(SQLITE_DB, 6)[:2] == b"\x78\x9c"
 
 
 def test_module_docs_state_the_importer_gate_and_claim_no_restore():
@@ -1199,12 +1231,15 @@ def test_synthetic_roundtrip_is_byte_identical_and_still_a_working_database(
     expected_rows = open_sqlite_bytes(original, tmp_path, "original.db")
     assert len(expected_rows) == rows
 
-    # Forward: module encrypts, module decrypts.
+    # Forward: module encrypts, module decrypts.  The forced SYNTH_TRAILER
+    # keeps this test's subject the crypto round-trip rather than the seal,
+    # which tests/test_decryptor_seal.py owns -- hence allow_broken_seal.
     blob = decryptor.encrypt_crypt15(
         original,
         SYNTH_E2E_KEY_HEX,
         reference_header=SYNTH_CRYPT15_HEADER,
         trailer=SYNTH_TRAILER,
+        allow_broken_seal=True,
     )
     path = write_file(tmp_path, "roundtrip.crypt15", blob)
     assert decryptor.detect_format(path) == "crypt15"
@@ -1250,6 +1285,7 @@ def test_synthetic_roundtrip_survives_a_second_generation(tmp_path):
             SYNTH_E2E_KEY_HEX,
             reference_header=SYNTH_CRYPT15_HEADER,
             trailer=SYNTH_TRAILER,
+            allow_broken_seal=True,
         ),
     )
     assert decryptor.decrypt_crypt15(second, SYNTH_E2E_KEY_HEX) == original

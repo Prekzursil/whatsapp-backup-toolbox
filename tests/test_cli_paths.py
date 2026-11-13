@@ -1434,8 +1434,46 @@ class TestRepairCommand:
         assert rc == 0
         for label in ("media rows dropped", "inbound statuses normalised",
                       "jid rows pruned", "receipt timestamps backfilled",
-                      "media cells backfilled", "sort_ids renumbered"):
+                      "media cells backfilled", "sort_ids renumbered",
+                      "tool indexes stripped"):
             assert label in out
+
+    def test_repair_leaves_no_tool_index_behind_on_an_existing_store(
+            self, tmp_path, capsys):
+        """The file keeps the shape it came in with (WhatsApp writes no index).
+
+        Measured 2026-11-13: a writable repair left 4 merge indexes in the
+        phone's own store and in the v5 payload, both of which had none.
+        """
+        store = _dup_store(tmp_path / "shape.db")
+        assert wv.main(["repair", str(store), "--dedupe-jids"]) == 0
+        capsys.readouterr()
+        with contextlib.closing(sqlite3.connect(str(store))) as probe:
+            left = probe.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                "AND name LIKE 'idx_%'").fetchone()[0]
+        assert left == 0
+
+    def test_strip_tool_indexes_names_what_it_dropped(self, tmp_path, capsys):
+        """Leftovers from an older run are reported, then removed, by name."""
+        store = make_msgstore(tmp_path / "leftover.db")
+        with contextlib.closing(sqlite3.connect(str(store))) as con:
+            con.execute("CREATE INDEX idx_jid_raw_string ON jid (raw_string)")
+            con.commit()
+        assert wv.main(["preflight", str(store)]) == 0
+        out = capsys.readouterr().out
+        assert "DEFECT: tool_indexes_present (1)" in out
+        assert "repair: wv.py repair %s --strip-tool-indexes" % store in out
+
+        assert wv.main(["repair", str(store), "--strip-tool-indexes"]) == 0
+        out = capsys.readouterr().out
+        assert "tool indexes stripped: 1" in out
+        assert "  idx_jid_raw_string" in out
+        with contextlib.closing(sqlite3.connect(str(store))) as probe:
+            left = probe.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                "AND name LIKE 'idx_%'").fetchone()[0]
+        assert left == 0
 
     def test_every_repair_option_has_a_cli_flag(self):
         """A repair with no flag is unreachable from the command line."""

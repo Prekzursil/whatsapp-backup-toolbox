@@ -992,10 +992,10 @@ def test_preflight_is_silent_on_every_native_normal_state(tmp_path):
     assert report.restorable is True
     assert report.not_checked == []
     assert set(report.counts.values()) == {0}, report.counts
-    # 9 declared checks + the media-NULL check. A literal, not a derivation
-    # from _PREFLIGHT_CHECKS: both sides of a derivation move together, so
-    # it would not notice a check being deleted.
-    assert len(report.counts) == 10
+    # 9 declared checks + the media-NULL and tool-index checks. A literal, not
+    # a derivation from _PREFLIGHT_CHECKS: both sides of a derivation move
+    # together, so it would not notice a check being deleted.
+    assert len(report.counts) == 11
 
 
 def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
@@ -1054,6 +1054,7 @@ def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
         "message_receipt_server_timestamp_null": 1,
         "jid_raw_string_blank": 1,
         "message_media_null_in_populated_column": 2,
+        "tool_indexes_present": 0,
     }
     by_code = {f.code: f for f in report.findings}
     assert set(by_code) == {
@@ -1452,6 +1453,7 @@ def test_repair_everything_clears_every_repairable_class(tmp_path):
         "message_receipt_server_timestamp_null": 1,
         "jid_raw_string_blank": 0,
         "message_media_null_in_populated_column": 2,
+        "tool_indexes_present": 0,
     }
 
     assert report.applied == [name for name, _needs in _repair_names()]
@@ -1515,7 +1517,12 @@ def test_repair_reports_not_applicable_instead_of_skipping_silently(tmp_path):
     finally:
         rec.close()
 
-    assert report.applied == ["dedupe_jids", "backfill_media_sentinels"]
+    # strip_tool_indexes needs nothing, so it applies to any target
+    assert report.applied == [
+        "dedupe_jids",
+        "backfill_media_sentinels",
+        "strip_tool_indexes",
+    ]
     assert report.not_applicable == [
         "drop_impossible_media (target lacks message.message_type)",
         "normalise_inbound_status (target lacks message.status, message.from_me)",
@@ -2171,15 +2178,22 @@ def test_repairs_and_checks_cross_reference_each_other(clean_db):
     finally:
         rec.close()
     flags = {name for name, _needs in _repair_names()}
-    from Utility.reconciler import _MEDIA_NULL_CODE, _PREFLIGHT_CHECKS
+    from Utility.reconciler import (
+        _MEDIA_NULL_CODE,
+        _PREFLIGHT_CHECKS,
+        _TOOL_INDEX_CODE,
+    )
 
     advertised = {c.repair for c in _PREFLIGHT_CHECKS if c.repair}
+    # the two discovered checks advertise these when they fire
+    advertised |= {"backfill_media_sentinels", "strip_tool_indexes"}
     assert advertised <= flags
     for name in flags:
         assert hasattr(Reconciler, "_repair_" + name)
     # and every check contributes exactly one key to counts
     assert set(report.counts) == {c.code for c in _PREFLIGHT_CHECKS} | {
-        _MEDIA_NULL_CODE
+        _MEDIA_NULL_CODE,
+        _TOOL_INDEX_CODE,
     }
 
 
@@ -2227,6 +2241,8 @@ def test_the_default_constructor_really_does_mutate_the_target(clean_db):
     rec = Reconciler(clean_db)
     try:
         assert rec.read_only is False
+        # the merge indexes exist while the handle is open...
+        assert index_names(clean_db) == sorted(before_indexes + TOOL_INDEXES)
     finally:
         rec.close()
 
@@ -2234,15 +2250,10 @@ def test_the_default_constructor_really_does_mutate_the_target(clean_db):
         "the writable constructor no longer mutates the target -- "
         "read_only=True would then be guarding nothing"
     )
-    assert index_names(clean_db) == sorted(
-        before_indexes
-        + [
-            "idx_chat_jid_row_id",
-            "idx_jid_raw_string",
-            "idx_message_chat_row_id",
-            "idx_message_key_id",
-        ]
-    )
+    # ...and since 14.11.2026 are dropped at close, so an existing store's
+    # index set ends as it began. Its BYTES still moved (pages written, then
+    # freed), which is why read_only=True stays necessary for inspection.
+    assert index_names(clean_db) == before_indexes
 
 
 def test_read_only_construction_plus_preflight_changes_not_one_byte(clean_db):
@@ -2609,3 +2620,116 @@ def test_a_primary_key_collision_is_a_counted_skip_not_a_raised_error(tmp_path):
         (11,),
     ]
     assert referrers_to_missing_jids(path, EXPECTED_REFERRERS) == {}
+
+
+# ===========================================================================
+# 9. Index hygiene -- a handle leaves an existing store's index set as found
+# ===========================================================================
+
+TOOL_INDEXES = [
+    "idx_chat_jid_row_id",
+    "idx_jid_raw_string",
+    "idx_message_chat_row_id",
+    "idx_message_key_id",
+]
+
+
+def _add_indexes(path, *ddl):
+    """Run ``CREATE INDEX`` statements against ``path`` (an older run's leftovers)."""
+    con = sqlite3.connect(str(path))
+    try:
+        for statement in ddl:
+            con.execute(statement)
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_the_tool_index_names_are_derived_from_the_ddl():
+    """One source of truth for the names preflight and repair look for."""
+    from Utility.reconciler import _TOOL_INDEX_NAMES
+
+    assert sorted(_TOOL_INDEX_NAMES) == TOOL_INDEXES
+
+
+def test_a_writable_handle_leaves_an_existing_store_index_set_as_found(clean_db):
+    """The merge indexes live as long as the handle, then go again.
+
+    Measured 2026-11-13: the phone's own store and the v5 payload carry 0
+    explicit indexes, and a writable ``wv.py repair`` left these 4 behind in
+    both (+43.9 MB on the phone's 724 MB store) -- a shape WhatsApp never
+    writes, found only because the real-data gate was extended to schema
+    objects after its row check had passed.
+    """
+    before = index_names(clean_db)
+    rec = Reconciler(clean_db)
+    try:
+        during = index_names(clean_db)
+    finally:
+        rec.close()
+
+    assert during == sorted(before + TOOL_INDEXES)  # the merge still has them
+    assert index_names(clean_db) == before
+
+
+def test_preflight_reports_the_tool_indexes_that_will_remain(tmp_path, clean_db):
+    """Leftovers from an older run, and a bootstrapped store's own, are reported."""
+    _add_indexes(clean_db, "CREATE INDEX idx_jid_raw_string ON jid (raw_string)")
+
+    reports = []
+    for read_only in (True, False):
+        rec = Reconciler(clean_db, read_only=read_only)
+        try:
+            reports.append(rec.preflight())
+        finally:
+            rec.close()
+    for report in reports:
+        finding = {f.code: f for f in report.findings}["tool_indexes_present"]
+        assert finding.count == 1
+        assert finding.severity == SEV_DEFECT
+        assert finding.repair == "strip_tool_indexes"
+        assert "idx_jid_raw_string" in finding.detail
+        assert report.restorable is True  # a divergence, not an import blocker
+    # the leftover survives the writable handle; the 3 it created do not
+    assert index_names(clean_db) == ["idx_jid_raw_string"]
+
+    fresh = Reconciler(str(tmp_path / "fresh.db"))
+    try:
+        bootstrapped = fresh.preflight()
+    finally:
+        fresh.close()
+    # a store this handle bootstrapped keeps its indexes -- so they count
+    assert bootstrapped.counts["tool_indexes_present"] == 4
+
+
+def test_repair_strip_tool_indexes_drops_only_this_tools_indexes(clean_db):
+    """Ours go; an index the owner made stays."""
+    _add_indexes(
+        clean_db,
+        "CREATE INDEX idx_jid_raw_string ON jid (raw_string)",
+        "CREATE INDEX idx_message_key_id ON message (key_id)",
+        "CREATE INDEX owner_index ON message (timestamp)",
+    )
+    rec = Reconciler(clean_db)
+    try:
+        report = rec.repair(RepairOptions(strip_tool_indexes=True))
+        after = rec.preflight()
+    finally:
+        rec.close()
+
+    assert report.applied == ["strip_tool_indexes"]
+    assert report.tool_indexes_stripped == ["idx_jid_raw_string", "idx_message_key_id"]
+    assert after.counts["tool_indexes_present"] == 0
+    assert index_names(clean_db) == ["owner_index"]
+
+
+def test_repair_strip_tool_indexes_on_a_bootstrapped_store_drops_all_four(tmp_path):
+    """A store this tool created keeps its indexes -- unless told otherwise."""
+    target = str(tmp_path / "fresh.db")
+    rec = Reconciler(target)
+    try:
+        report = rec.repair(RepairOptions(strip_tool_indexes=True))
+    finally:
+        rec.close()
+    assert report.tool_indexes_stripped == TOOL_INDEXES
+    assert index_names(target) == []

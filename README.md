@@ -261,7 +261,10 @@ the phone's store it changed **no row at all**. The first version of
 genuine cells — and was fixed; see
 [docs/restore-reality.md §5a](docs/restore-reality.md). Rows are not the whole
 file: that same run left this tool's four merge indexes behind in a store that
-had none — see "What that gate does not see" in the same section.
+had none. Since 14.11.2026 a repair leaves an existing store's index set as it
+found it; leftovers from an older run, or a store this tool created itself, are
+reported by `preflight` as `tool_indexes_present` and removed by
+`--strip-tool-indexes` (included in `--all`).
 
 ### 8. Check a backup's integrity seal (keyless)
 

@@ -479,6 +479,7 @@ def cmd_repair(args) -> int:
         ("receipt timestamps backfilled", report.receipt_timestamps_backfilled),
         ("media cells backfilled", report.media_cells_backfilled),
         ("sort_ids renumbered", report.sort_ids_renumbered),
+        ("tool indexes stripped", len(report.tool_indexes_stripped)),
     ):
         print(f"{name}: {value}")
     if report.media_columns_unmappable:
@@ -486,6 +487,8 @@ def cmd_repair(args) -> int:
             "media columns NOT backfilled (no proven value): "
             + ", ".join(report.media_columns_unmappable)
         )
+    for name in report.tool_indexes_stripped:
+        print(f"  {name}")
     return _EXIT_OK
 
 

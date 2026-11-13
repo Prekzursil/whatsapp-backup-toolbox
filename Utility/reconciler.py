@@ -231,6 +231,13 @@ _INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_message_key_id ON message(key_id)",
 )
 
+#: The names of the merge indexes above, derived from the DDL so the two can
+#: never drift. A WhatsApp-written store carries none of them -- measured
+#: 2026-11-13: the phone's own store and the v5 payload hold 0 explicit
+#: indexes -- so a writable handle on an existing store drops the ones it
+#: created when it closes (see :meth:`Reconciler.close`).
+_TOOL_INDEX_NAMES: Tuple[str, ...] = tuple(ddl.split()[5] for ddl in _INDEX_DDL)
+
 # Columns never copied verbatim on insert (they are remapped or freshly
 # assigned by the reconciler).
 #: Message columns the reconciler assigns itself rather than copying verbatim,
@@ -622,6 +629,7 @@ _PREFLIGHT_CHECKS: Tuple[_Check, ...] = (
 #: ``message_media`` column-level NULL check, run separately because its
 #: column list is discovered from the target rather than declared.
 _MEDIA_NULL_CODE = "message_media_null_in_populated_column"
+_TOOL_INDEX_CODE = "tool_indexes_present"
 
 #: Codes whose severity is :data:`SEV_BLOCKER`. Derived, never re-listed, so
 #: it cannot drift from :data:`_PREFLIGHT_CHECKS`. Used by
@@ -658,6 +666,8 @@ _REPAIRS: Tuple[Tuple[str, Tuple[Tuple[str, Tuple[str, ...]], ...]], ...] = (
     # it, so a table without it cannot be scoped and the repair must not run.
     ("backfill_media_sentinels", (("message_media", ("message_row_id",)),)),
     ("renumber_zero_sort_ids", (("message", ("_id", "sort_id")),)),
+    # Last: the repairs above run faster with the indexes still in place.
+    ("strip_tool_indexes", ()),
 )
 
 #: ``{repair name: requirements}`` -- the same table as :data:`_REPAIRS`, keyed
@@ -877,6 +887,7 @@ class RepairOptions:
     backfill_receipt_server_timestamp: bool = False
     backfill_media_sentinels: bool = False
     renumber_zero_sort_ids: bool = False
+    strip_tool_indexes: bool = False
 
     @classmethod
     def everything(cls) -> "RepairOptions":
@@ -913,6 +924,9 @@ class RepairReport:
             reporting the gap. Reported on purpose -- see
             :meth:`Reconciler._repair_backfill_media_sentinels`.
         sort_ids_renumbered: ``sort_id = 0`` rows given a fresh ordering key.
+        tool_indexes_stripped: This tool's merge indexes dropped by
+            ``strip_tool_indexes`` that would otherwise have stayed in the
+            file (leftovers of an older run, or a store this tool created).
     """
 
     applied: List[str] = field(default_factory=list)
@@ -926,6 +940,7 @@ class RepairReport:
     media_cells_backfilled: int = 0
     media_columns_unmappable: List[str] = field(default_factory=list)
     sort_ids_renumbered: int = 0
+    tool_indexes_stripped: List[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -984,6 +999,10 @@ class Reconciler:
         # Taken by repair() before any repair runs; see
         # _repair_backfill_media_sentinels for why it cannot be recomputed.
         self._media_cohort_snapshot: List[Tuple[List[str], int]] = []
+        # Merge indexes this handle created, and whether it created the store
+        # itself; together they decide what close() drops (see close()).
+        self._created_indexes: List[str] = []
+        self._bootstrapped = False
         self._target_file = Path(self.target_path).resolve()
         if self._read_only:
             # No mkdir, no CREATE: a read-only open of a path that is not
@@ -1000,6 +1019,13 @@ class Reconciler:
             )
         try:
             if not self._read_only:
+                # A store with none of the canonical tables is being created
+                # by this handle: it is this tool's own working store, and it
+                # keeps its merge indexes for the next merge.
+                self._bootstrapped = not any(
+                    self._table_exists(self._conn, table)
+                    for table in self.REQUIRED_TABLES
+                )
                 self._ensure_schema()
             # Validate before the indexes: ``idx_jid_raw_string`` itself needs
             # ``jid.raw_string``, so a foreign target must be rejected with a
@@ -1250,7 +1276,19 @@ class Reconciler:
         ``test_read_only_close_writes_nothing_because_commit_is_a_no_op``
         instead -- that test asserts the file's sha256, which is the thing
         that actually matters and would catch SQLite ever changing.
+
+        On an EXISTING store, the merge indexes this handle created are
+        dropped first, so the store's index set ends as it began. Measured
+        2026-11-13: the phone's own store and the v5 payload carry 0 explicit
+        indexes, and a writable ``repair`` used to leave these 4 behind in
+        both (+43.9 MB on the phone's 724 MB store). A store this handle
+        bootstrapped is this tool's own and keeps them; the preflight's
+        ``tool_indexes_present`` then reports them and ``strip_tool_indexes``
+        removes them. Read-only handles create nothing, so drop nothing.
         """
+        if not self._bootstrapped:
+            for name in self._created_indexes:
+                self._conn.execute("DROP INDEX IF EXISTS %s" % self._q(name))
         self._conn.commit()
         self._conn.close()
 
@@ -1271,12 +1309,34 @@ class Reconciler:
         """Create the lookup indexes the merge joins on.
 
         Called only after :meth:`_validate_target_schema`, which guarantees
-        every indexed column exists.
+        every indexed column exists. Records which of them did not exist
+        before, so :meth:`close` can drop exactly those.
         """
+        before = self._index_names()
         cur = self._conn.cursor()
         for idx in _INDEX_DDL:
             cur.execute(idx)
         self._conn.commit()
+        self._created_indexes = sorted(set(_TOOL_INDEX_NAMES) - before)
+
+    def _index_names(self) -> Set[str]:
+        """Every index name in the target (autoindexes included)."""
+        return {
+            r[0]
+            for r in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+
+    def _remaining_tool_indexes(self) -> List[str]:
+        """This tool's merge indexes that will still be in the file after close.
+
+        A pre-existing one stays; one this handle created goes at close --
+        unless the handle bootstrapped the store, which keeps all of them.
+        """
+        present = set(_TOOL_INDEX_NAMES) & self._index_names()
+        leaving = set() if self._bootstrapped else set(self._created_indexes)
+        return sorted(present - leaving)
 
     def _validate_target_schema(self) -> None:
         """Fail fast when the target cannot express ``(jid, key_id)`` identity.
@@ -1884,7 +1944,43 @@ class Reconciler:
                     )
                 )
         self._preflight_media_nulls(report)
+        self._preflight_tool_indexes(report)
         return report
+
+    def _preflight_tool_indexes(self, report: PreflightReport) -> None:
+        """Report this tool's merge indexes that will remain in the file.
+
+        A WhatsApp-written store carries no explicit index at all (measured
+        2026-11-13 on the phone's own store and on the v5 payload), so these
+        make the file diverge from the shape the app writes. Whether the
+        importer minds is not established; a payload meant for a device should
+        not carry them. Indexes this handle created and will drop at close are
+        not counted -- they will not be in the file.
+
+        Args:
+            report: Report to append to (mutated in place).
+        """
+        remaining = self._remaining_tool_indexes()
+        report.counts[_TOOL_INDEX_CODE] = len(remaining)
+        if remaining:
+            report.findings.append(
+                PreflightFinding(
+                    code=_TOOL_INDEX_CODE,
+                    severity=SEV_DEFECT,
+                    count=len(remaining),
+                    detail=(
+                        "this tool's own merge index(es) are in the file: %s. "
+                        "A WhatsApp-written store carries no explicit index "
+                        "(measured: 0 in the phone's own store and in the v5 "
+                        "payload), so they make the payload diverge from the "
+                        "app's own shape -- whether the importer minds is not "
+                        "established. Left by an older version of this tool or "
+                        "by a store this tool created; drop them before "
+                        "building a container from it." % ", ".join(remaining)
+                    ),
+                    repair="strip_tool_indexes",
+                )
+            )
 
     def _preflight_media_nulls(self, report: PreflightReport) -> None:
         """Add the ``message_media`` NULL-vs-sentinel finding to ``report``.
@@ -2734,6 +2830,18 @@ class Reconciler:
                     (proofs[col][1],),
                 ).rowcount
         report.media_columns_unmappable.sort()
+
+    def _repair_strip_tool_indexes(self, report: RepairReport) -> None:
+        """Drop every merge index this tool creates, wherever it came from.
+
+        Reports the ones that would otherwise have stayed in the file; an
+        index this handle created on an existing store goes at close anyway.
+        An index of any other name -- the owner's, or the app's -- is never
+        touched.
+        """
+        report.tool_indexes_stripped = self._remaining_tool_indexes()
+        for name in _TOOL_INDEX_NAMES:
+            self._conn.execute("DROP INDEX IF EXISTS %s" % self._q(name))
 
     def _repair_renumber_zero_sort_ids(self, report: RepairReport) -> None:
         """Give every ``sort_id = 0`` row a fresh ordering key.

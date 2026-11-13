@@ -465,7 +465,8 @@ The checks, in report order:
 | `message_sort_id_zero` | defect | `renumber_zero_sort_ids` |
 | `message_receipt_server_timestamp_null` | defect | `backfill_receipt_server_timestamp` |
 | `jid_raw_string_blank` | defect | — |
-| `message_media_null_in_populated_column` | defect | `backfill_media_sentinels` — offered only when a cohort column holds a single proven value. On the v5 payload none of the 15 does, so the finding carries **no** flag and says why |
+| `message_media_null_in_populated_column` | defect | `backfill_media_sentinels` — offered only when a cohort group holds a single proven value in every column. On the v5 payload none of the 15 does, so the finding carries **no** flag and says why |
+| `tool_indexes_present` | defect | `strip_tool_indexes` — this tool's own merge indexes that will stay in the file (a WhatsApp-written store has none) |
 
 `Reconciler.repair(RepairOptions…)` applies the named repairs and returns a
 `RepairReport`. Repairing is a **write** to the target, so work on a copy.
@@ -556,23 +557,32 @@ the phone's store, on any change at all.
 Run that comparison before trusting any new repair. A repair that is not a
 no-op on a store WhatsApp wrote is changing something WhatsApp considers normal.
 
-**What that gate does not see: schema objects.** It compares rows. `wv.py repair`
-opens the store writable, and the default constructor adds four merge indexes —
-`idx_chat_jid_row_id`, `idx_jid_raw_string`, `idx_message_chat_row_id`,
-`idx_message_key_id` — to a file that had none: measured 2026-11-13, both the
-phone's own store and the v5 payload carry **0** explicit indexes, and both
-repaired copies carry these 4 (+43.9 MB on the phone's 724,455,424-byte
-store). Whether the
-importer minds is not established; a payload meant for a device should match
-the device's own shape, so drop them before building a container from it:
+**What that gate first missed: schema objects.** It compared rows only. `wv.py
+repair` opens the store writable, and the default constructor adds four merge
+indexes — `idx_chat_jid_row_id`, `idx_jid_raw_string`, `idx_message_chat_row_id`,
+`idx_message_key_id` — and on 2026-11-13 it left them in files that had none:
+the phone's own store and the v5 payload both carry **0** explicit indexes, and
+both repaired copies carried these 4 (+43.9 MB on the phone's
+724,455,424-byte store). Whether the importer minds is not established; a
+payload meant for a device should match the device's own shape.
 
-```sql
-DROP INDEX IF EXISTS idx_chat_jid_row_id;
-DROP INDEX IF EXISTS idx_jid_raw_string;
-DROP INDEX IF EXISTS idx_message_chat_row_id;
-DROP INDEX IF EXISTS idx_message_key_id;
-VACUUM;
-```
+The gate was extended to compare indexes, triggers and views too, and was seen
+to fail on exactly this (4 indexes added) before anything was changed. Since
+2026-11-14 a writable handle on an **existing** store drops the merge indexes it
+created when it closes, so the store's index set ends as it began. A store the
+handle bootstrapped is this tool's own and keeps them; `preflight` reports any
+that will stay (`tool_indexes_present`), and `--strip-tool-indexes` — part of
+`--all` — removes them, never touching an index of any other name.
+
+| Code | Target | Rows + schema objects |
+|---|---|---|
+| before the index fix | the phone's own store | **FAILED** — 4 tool indexes added |
+| index fix | the phone's own store | **PASS** — `repair --all` changes no row and no schema object, 310 tables |
+| index fix | the merged v5 payload | **PASS** — 0 genuine rows touched, no schema object added or removed |
+
+The file's *bytes* still change on any writable open — pages are written and
+freed — so `VACUUM` a payload before sealing if you want it compact, and keep
+using `read_only=True` (what `wv.py preflight` does) for inspection.
 
 ### The queries, and the native baseline that justifies each one
 

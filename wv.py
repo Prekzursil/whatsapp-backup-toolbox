@@ -434,21 +434,38 @@ def cmd_preflight(args) -> int:
 def cmd_repair(args) -> int:
     """Apply the named repairs to a payload. Mutates the file."""
     flags = [f.name for f in fields(RepairOptions)]
+    sender_reference = args.backfill_group_senders_from
     if args.all:
         options = RepairOptions.everything()
     else:
         chosen = {name: bool(getattr(args, name)) for name in flags}
-        if not any(chosen.values()):
+        if not any(chosen.values()) and not sender_reference:
             print(
                 "error: name at least one repair (or --all); nothing was " "changed",
                 file=sys.stderr,
             )
             return _EXIT_USAGE
         options = RepairOptions(**chosen)
+    if sender_reference:
+        # Refuse an unusable reference BEFORE any repair touches the target.
+        try:
+            Reconciler.sender_reference_kind(sender_reference)
+        except (ValueError, sqlite3.Error) as exc:
+            print(
+                f"error: cannot use {sender_reference} as a sender reference: "
+                f"{exc}; nothing was changed",
+                file=sys.stderr,
+            )
+            return _EXIT_ERROR
 
     reconciler = _open_target(args.target)
     try:
         report = reconciler.repair(options)
+        senders = (
+            reconciler.backfill_group_senders(sender_reference)
+            if sender_reference
+            else None
+        )
     finally:
         reconciler.close()
 
@@ -489,6 +506,18 @@ def cmd_repair(args) -> int:
         )
     for name in report.tool_indexes_stripped:
         print(f"  {name}")
+    if senders is not None:
+        print(
+            f"group senders backfilled: {senders.filled} of {senders.candidates} "
+            f"(reference: {senders.reference_kind}; by key "
+            f"{senders.filled_by_key}, by content {senders.filled_by_content})"
+        )
+        print(
+            f"  left unattributed: no match {senders.no_match}, reference has "
+            f"no sender {senders.reference_without_sender}, ambiguous "
+            f"{senders.ambiguous}, sender not in this store "
+            f"{senders.sender_jid_absent}"
+        )
     return _EXIT_OK
 
 
@@ -656,6 +685,16 @@ def build_parser() -> argparse.ArgumentParser:
             dest=_flag.name,
             action="store_true",
         )
+    p_rep.add_argument(
+        "--backfill-group-senders-from",
+        dest="backfill_group_senders_from",
+        metavar="REFERENCE",
+        default=None,
+        help="fill the sender of incoming group messages that have none, from "
+        "a store that still holds it: the source phone's msgstore or an "
+        "iPhone ChatStorage.sqlite (opened read-only). Runs after the named "
+        "repairs; never overwrites a sender, never invents a jid",
+    )
     p_rep.set_defaults(func=cmd_repair)
 
     p_seal = sub.add_parser(

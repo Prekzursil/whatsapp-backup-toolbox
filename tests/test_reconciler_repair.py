@@ -970,6 +970,9 @@ def test_preflight_is_silent_on_every_native_normal_state(tmp_path):
             # media on a media-carrying type, so not "impossible"
             msg_row(9, 500, "KEY-N8", sender_jid=9, message_type=1),
             media_row(9, 500),
+            # an incoming GROUP message whose sender is the 0 sentinel: the
+            # phone's own store has exactly one, so it is not "missing"
+            msg_row(10, 500, "KEY-N9", sender_jid=0),
             # orphan receipt_user row (its message_row_id resolves to nothing)
             (
                 "INSERT INTO receipt_user (_id, message_row_id, "
@@ -992,10 +995,10 @@ def test_preflight_is_silent_on_every_native_normal_state(tmp_path):
     assert report.restorable is True
     assert report.not_checked == []
     assert set(report.counts.values()) == {0}, report.counts
-    # 9 declared checks + the media-NULL and tool-index checks. A literal, not
-    # a derivation from _PREFLIGHT_CHECKS: both sides of a derivation move
+    # 10 declared checks + the media-NULL and tool-index checks. A literal,
+    # not a derivation from _PREFLIGHT_CHECKS: both sides of a derivation move
     # together, so it would not notice a check being deleted.
-    assert len(report.counts) == 11
+    assert len(report.counts) == 12
 
 
 def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
@@ -1055,6 +1058,7 @@ def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
         "jid_raw_string_blank": 1,
         "message_media_null_in_populated_column": 2,
         "tool_indexes_present": 0,
+        "message_group_sender_missing": 0,
     }
     by_code = {f.code: f for f in report.findings}
     assert set(by_code) == {
@@ -1147,6 +1151,7 @@ def test_preflight_reports_not_checked_rather_than_a_silent_pass(tmp_path):
         "message_status_inbound_transient",
         "message_sort_id_zero",
         "message_receipt_server_timestamp_null",
+        "message_group_sender_missing",
     }
     for code, finding in not_checked.items():
         assert finding.count == -1, code
@@ -1454,6 +1459,7 @@ def test_repair_everything_clears_every_repairable_class(tmp_path):
         "jid_raw_string_blank": 0,
         "message_media_null_in_populated_column": 2,
         "tool_indexes_present": 0,
+        "message_group_sender_missing": 0,
     }
 
     assert report.applied == [name for name, _needs in _repair_names()]
@@ -2034,9 +2040,7 @@ def test_preflight_media_finding_advertises_a_repair_only_when_one_can_fill(
     ]
     assert finding.count == 2
     assert finding.repair == ""  # nothing can fill it without fabricating
-    assert "no group holds a single proven value in every column" in (
-        finding.detail
-    )
+    assert "no group holds a single proven value in every column" in (finding.detail)
 
     # The proven case still advertises the repair: height and is_offloaded are
     # NULL together on row 2 and constant (20, 0) where present.
@@ -2529,9 +2533,7 @@ def test_an_unrunnable_jid_key_check_also_blocks_restorable(tmp_path):
         # _JID_DDL declares all five, so the state has to be reached by
         # replacing the table -- which a caller holding a live handle can do.
         rec._conn.execute("DROP TABLE jid")
-        rec._conn.execute(
-            "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT)"
-        )
+        rec._conn.execute("CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT)")
         rec._conn.commit()
         report = rec.preflight()
     finally:
@@ -2591,13 +2593,11 @@ def test_a_primary_key_collision_is_a_counted_skip_not_a_raised_error(tmp_path):
         # BOTH members of the ALICE group own a lid_display_name row, so
         # collapsing them would put two rows on lid_row_id = 1.
         (
-            "INSERT INTO lid_display_name (lid_row_id, display_name) "
-            "VALUES (?,?)",
+            "INSERT INTO lid_display_name (lid_row_id, display_name) " "VALUES (?,?)",
             (1, "synth-a"),
         ),
         (
-            "INSERT INTO lid_display_name (lid_row_id, display_name) "
-            "VALUES (?,?)",
+            "INSERT INTO lid_display_name (lid_row_id, display_name) " "VALUES (?,?)",
             (11, "synth-a-alt"),
         ),
     )
@@ -2733,3 +2733,316 @@ def test_repair_strip_tool_indexes_on_a_bootstrapped_store_drops_all_four(tmp_pa
         rec.close()
     assert report.tool_indexes_stripped == TOOL_INDEXES
     assert index_names(target) == []
+
+
+# ===========================================================================
+# 10. Group-sender backfill -- from a store that still holds the sender
+#
+# Measured 2026-11-13 on the campaign's v5 payload: 2,779 merged incoming
+# group messages carried sender_jid_row_id NULL (the phone's own store: 0).
+# 1,069 system messages match the iPhone ChatStorage by key_id (and agree
+# 1,069/1,069 with the earlier Android lineage); 1,710 texts were RE-KEYED by
+# a converter and match only by content -- same group, same instant (+-1 s),
+# same text -- each with exactly one candidate. Every identifier below is a
+# synthetic placeholder.
+# ===========================================================================
+
+LID_A, LID_B, LID_C, LID_STRANGER = "111@lid", "222@lid", "333@lid", "999@lid"
+OTHER_GROUP = "8765-4321@g.us"
+APPLE_EPOCH = 978307200
+
+IOS_SCHEMA = """
+CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID VARCHAR);
+CREATE TABLE ZWAGROUPMEMBER (Z_PK INTEGER PRIMARY KEY, ZMEMBERJID VARCHAR);
+CREATE TABLE ZWAMESSAGE (
+    Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZGROUPMEMBER INTEGER,
+    ZISFROMME INTEGER, ZSTANZAID VARCHAR, ZMESSAGEDATE TIMESTAMP, ZTEXT VARCHAR);
+"""
+
+
+def _sender_target(tmp_path, messages, extra=()):
+    """A merged store: group chat 100, one-to-one chat 200, three lids.
+
+    Its jid row ids differ from every reference's, so a backfill that matched
+    senders by row id instead of by raw_string would put the wrong author on.
+    """
+    return build(
+        tmp_path / "target.db",
+        REPAIR_SCHEMA,
+        (
+            jid_row(1, ALICE),
+            jid_row(5, GROUP, server="g.us"),
+            jid_row(6, LID_A, server="lid"),
+            jid_row(7, LID_B, server="lid"),
+            jid_row(8, LID_C, server="lid"),
+            chat_row(100, 5, "Group"),
+            chat_row(200, 1, "Alice"),
+        )
+        + tuple(extra)
+        + tuple(messages),
+    )
+
+
+def _android_reference(tmp_path, messages, schema=REPAIR_SCHEMA):
+    """The same group in an Android store (chat 900, its own jid row ids)."""
+    return build(
+        tmp_path / "reference.db",
+        schema,
+        (
+            jid_row(41, GROUP, server="g.us"),
+            jid_row(46, LID_A, server="lid"),
+            jid_row(47, LID_B, server="lid"),
+            jid_row(48, LID_C, server="lid"),
+            jid_row(49, LID_STRANGER, server="lid"),
+            chat_row(900, 41, "Group"),
+        )
+        + tuple(messages),
+    )
+
+
+def _ios_row(pk, chat_pk, member_pk, stanza, apple_seconds, text):
+    """An ``INSERT`` pair for one ZWAMESSAGE row (incoming)."""
+    return (
+        "INSERT INTO ZWAMESSAGE (Z_PK, ZCHATSESSION, ZGROUPMEMBER, ZISFROMME, "
+        "ZSTANZAID, ZMESSAGEDATE, ZTEXT) VALUES (?,?,?,0,?,?,?)",
+        (pk, chat_pk, member_pk, stanza, apple_seconds, text),
+    )
+
+
+def senders(path):
+    """``{message _id: sender_jid_row_id}``."""
+    return dict(query(path, "SELECT _id, sender_jid_row_id FROM message"))
+
+
+def test_backfill_group_senders_from_an_android_store(tmp_path):
+    """Key match first, content match second; every skip is named."""
+    target = _sender_target(
+        tmp_path,
+        (
+            msg_row(1, 100, "K1"),  # key match -> LID_A
+            msg_row(2, 100, "K2", sender_jid=7),  # attributed: never overwritten
+            msg_row(3, 100, "K3", from_me=1),  # own message: not a candidate
+            msg_row(4, 200, "K4"),  # one-to-one chat: not a candidate
+            msg_row(5, 100, "K5"),  # the reference has no sender either
+            msg_row(6, 100, "K6", timestamp=50_000),  # re-keyed: content match
+            msg_row(7, 100, "K7"),  # nowhere in the reference
+            msg_row(8, 100, "K8"),  # two reference rows, two senders
+            msg_row(9, 100, "K9"),  # sender not in the target's jid table
+            msg_row(10, 100, "K10"),  # sender's raw_string is two jid rows here
+        ),
+        # a second jid row for LID_C: the target cannot say which one it is
+        extra=(jid_row(9, LID_C, server="lid"),),
+    )
+    reference = _android_reference(
+        tmp_path,
+        (
+            msg_row(1, 900, "K1", sender_jid=46),
+            msg_row(2, 900, "K2", sender_jid=46),
+            msg_row(5, 900, "K5", sender_jid=0),
+            msg_row(6, 900, "ORIG-6", sender_jid=47, timestamp=50_400),
+            msg_row(18, 900, "K8", sender_jid=46),
+            msg_row(28, 900, "K8", sender_jid=47),
+            msg_row(9, 900, "K9", sender_jid=49),
+            msg_row(10, 900, "K10", sender_jid=48),
+        ),
+    )
+    assert Reconciler.sender_reference_kind(reference) == "android"
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+        again = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+
+    assert report.reference_kind == "android"
+    assert (report.candidates, report.filled_by_key, report.filled_by_content) == (
+        7,
+        1,
+        1,
+    )
+    assert report.filled == 2
+    assert report.reference_without_sender == 1
+    assert report.no_match == 1
+    assert report.ambiguous == 2  # K8 (two senders) and K10 (two jid rows)
+    assert report.sender_jid_absent == 1
+    assert senders(target) == {
+        1: 6,  # LID_A, mapped by raw_string (the reference row id is 46)
+        2: 7,
+        3: None,
+        4: None,
+        5: None,
+        6: 7,  # LID_B, by content
+        7: None,
+        8: None,
+        9: None,
+        10: None,
+    }
+    # idempotent: what it filled is no longer a candidate, the rest stay put
+    assert (again.candidates, again.filled) == (5, 0)
+
+
+def test_backfill_group_senders_from_an_iphone_chatstorage(tmp_path):
+    """iPhone stores: ZSTANZAID for the key, ZGROUPMEMBER for the sender."""
+    t_ms = 1_700_000_000_000
+    d = t_ms / 1000 - APPLE_EPOCH
+    target = _sender_target(
+        tmp_path,
+        (
+            msg_row(1, 100, "S1", message_type=7),  # system message: by key
+            msg_row(2, 100, "RK-2", timestamp=t_ms),  # re-keyed: by content
+            msg_row(3, 100, "RK-3", timestamp=t_ms),  # 5 s off: no match
+            msg_row(4, 100, "RK-4", timestamp=t_ms),  # other text: no match
+            msg_row(5, 100, "RK-5", timestamp=t_ms),  # two candidates: ambiguous
+            msg_row(6, 100, "RK-6", timestamp=t_ms),  # no member on the iPhone
+            msg_row(7, 100, "RK-7", timestamp=t_ms),  # member unknown here
+            msg_row(8, 100, "RK-8", timestamp=t_ms),  # only in another group
+        ),
+    )
+    reference = build(
+        tmp_path / "ChatStorage.sqlite",
+        IOS_SCHEMA,
+        (
+            ("INSERT INTO ZWACHATSESSION VALUES (?,?)", (1, GROUP)),
+            ("INSERT INTO ZWACHATSESSION VALUES (?,?)", (2, OTHER_GROUP)),
+            ("INSERT INTO ZWAGROUPMEMBER VALUES (?,?)", (1, LID_A)),
+            ("INSERT INTO ZWAGROUPMEMBER VALUES (?,?)", (2, LID_B)),
+            ("INSERT INTO ZWAGROUPMEMBER VALUES (?,?)", (3, LID_STRANGER)),
+            _ios_row(1, 1, 1, "S1", d, None),
+            _ios_row(2, 1, 2, "ORIG-2", d + 0.4, "text-2"),
+            _ios_row(3, 1, 1, "ORIG-3", d + 5, "text-3"),
+            _ios_row(4, 1, 1, "ORIG-4", d, "other"),
+            _ios_row(5, 1, 1, "ORIG-5a", d, "text-5"),
+            _ios_row(6, 1, 2, "ORIG-5b", d, "text-5"),
+            _ios_row(7, 1, None, "ORIG-6", d, "text-6"),
+            _ios_row(8, 1, 3, "ORIG-7", d, "text-7"),
+            _ios_row(9, 2, 1, "ORIG-8", d, "text-8"),
+        ),
+    )
+    assert Reconciler.sender_reference_kind(reference) == "ios"
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+
+    assert report.reference_kind == "ios"
+    assert report.candidates == 8
+    assert (report.filled_by_key, report.filled_by_content) == (1, 1)
+    assert report.no_match == 3
+    assert report.ambiguous == 1
+    assert report.reference_without_sender == 1
+    assert report.sender_jid_absent == 1
+    filled = {k: v for k, v in senders(target).items() if v is not None}
+    assert filled == {1: 6, 2: 7}
+
+
+def test_backfill_group_senders_without_a_text_column_matches_by_key_only(
+    tmp_path,
+):
+    """An older reference with no text cannot prove a content match."""
+    target = _sender_target(
+        tmp_path,
+        (msg_row(1, 100, "K1"), msg_row(6, 100, "K6", timestamp=50_000)),
+    )
+    reference = _android_reference(
+        tmp_path,
+        (
+            (
+                "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                "sender_jid_row_id, timestamp) VALUES (?,?,?,?,?,?)",
+                (1, 900, 0, "K1", 46, 1000),
+            ),
+            (
+                "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                "sender_jid_row_id, timestamp) VALUES (?,?,?,?,?,?)",
+                (6, 900, 0, "ORIG-6", 47, 50_000),
+            ),
+        ),
+        schema=REPAIR_SCHEMA.replace("    text_data TEXT,\n", "", 1),
+    )
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+    assert (report.filled_by_key, report.filled_by_content, report.no_match) == (
+        1,
+        0,
+        1,
+    )
+
+
+def test_backfill_group_senders_rejects_an_unrecognised_reference(tmp_path):
+    """Named refusal, nothing changed, and nothing left attached."""
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    reference = build(tmp_path / "other.db", "CREATE TABLE notes (body TEXT);")
+    with pytest.raises(ValueError, match="neither an Android msgstore"):
+        Reconciler.sender_reference_kind(reference)
+    rec = opened(target)
+    try:
+        with pytest.raises(ValueError, match="neither an Android msgstore"):
+            rec.backfill_group_senders(reference)
+        attached = [r[1] for r in rec._conn.execute("PRAGMA database_list")]
+    finally:
+        rec.close()
+    assert "wv_ref" not in attached
+    assert senders(target) == {1: None}
+
+
+def test_backfill_group_senders_refuses_a_read_only_handle(tmp_path):
+    """It writes, so a read-only handle must say so instead of trying."""
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    rec = Reconciler(target, read_only=True)
+    try:
+        with pytest.raises(ValueError, match="read-only"):
+            rec.backfill_group_senders(target)
+    finally:
+        rec.close()
+
+
+def test_backfill_group_senders_names_what_the_target_lacks(tmp_path):
+    """No guessing on a target that cannot say which chats are groups."""
+    target = build(
+        tmp_path / "noserver.db",
+        """
+        CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
+        CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER);
+        CREATE TABLE message (
+            _id INTEGER PRIMARY KEY, chat_row_id INTEGER, key_id TEXT,
+            from_me INTEGER, sender_jid_row_id INTEGER, timestamp INTEGER,
+            text_data TEXT);
+        CREATE TABLE message_media (message_row_id INTEGER PRIMARY KEY);
+        """,
+    )
+    reference = _android_reference(tmp_path, ())
+    rec = opened(target)
+    try:
+        with pytest.raises(ValueError, match=r"target lacks jid\.server"):
+            rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+
+
+def test_preflight_reports_incoming_group_messages_with_no_sender(tmp_path):
+    """NULL senders on incoming group messages: counted, and the fix is named."""
+    target = _sender_target(
+        tmp_path,
+        (
+            msg_row(1, 100, "K1"),  # counted
+            msg_row(2, 100, "K2"),  # counted
+            msg_row(3, 100, "K3", sender_jid=0),  # native's own 0: not counted
+            msg_row(4, 100, "K4", from_me=1),  # own message: not counted
+            msg_row(5, 200, "K5"),  # one-to-one chat: not counted
+            msg_row(6, 100, "K6", sender_jid=6),  # attributed
+        ),
+    )
+    rec = opened(target)
+    try:
+        report = rec.preflight()
+    finally:
+        rec.close()
+    finding = {f.code: f for f in report.findings}["message_group_sender_missing"]
+    assert finding.count == 2
+    assert finding.severity == SEV_DEFECT
+    assert finding.repair == ""  # no boolean fix: the sender must come from a store
+    assert "--backfill-group-senders-from" in finding.detail

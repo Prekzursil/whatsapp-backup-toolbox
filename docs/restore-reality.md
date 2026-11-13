@@ -467,6 +467,7 @@ The checks, in report order:
 | `jid_raw_string_blank` | defect | — |
 | `message_media_null_in_populated_column` | defect | `backfill_media_sentinels` — offered only when a cohort group holds a single proven value in every column. On the v5 payload none of the 15 does, so the finding carries **no** flag and says why |
 | `tool_indexes_present` | defect | `strip_tool_indexes` — this tool's own merge indexes that will stay in the file (a WhatsApp-written store has none) |
+| `message_group_sender_missing` | defect | — no boolean flag: the sender must come from a store that still holds it, via `--backfill-group-senders-from <reference>` (an Android msgstore or an iPhone `ChatStorage.sqlite`) |
 
 `Reconciler.repair(RepairOptions…)` applies the named repairs and returns a
 `RepairReport`. Repairing is a **write** to the target, so work on a copy.
@@ -778,20 +779,37 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
 - **The unexplained ~190 CPU-minutes** (§3b). Not accounted for by any
   hypothesis, including the seal. Until it has an owner, no fix should be
   described as a cure.
-- **Unattributed group messages in the merged payload** (measured 2026-11-13,
-  read-only). 2,779 merged *incoming* group messages — 1,710 text, 1,069 system,
-  across 167 groups — have `sender_jid_row_id IS NULL`; the phone's own writer
-  attributes 446,594 of its 446,595 incoming group messages. Restored as-is,
-  those 1,710 texts would be expected to show no sender — inferred from the
-  schema, not tested on a device. `preflight` does not check this yet
-  and no repair exists. Probed read-only across the campaign's nine earlier
-  stores: the **1,069 system messages** all carry their sender in the earlier
-  merged lineages, so the native-base rebuild dropped it and it is recoverable;
-  the **1,710 texts** (1,700 distinct `key_id`s) have no sender in any of them —
-  never captured by any merge. The original iPhone source is the remaining
-  place to look; not yet established. A further 3,895 merged rows hold NULL where the native
-  writer stores `0` (one-to-one chats and own messages); whether the app treats
-  the two differently is unknown.
+- **Unattributed group messages in the merged payload — now detected and
+  mostly repaired** (measured 2026-11-13/14, read-only except on copies).
+  2,779 merged *incoming* group messages — 1,710 text, 1,069 system, across 167
+  groups — had `sender_jid_row_id IS NULL`; the phone's own writer attributes
+  446,594 of its 446,595 incoming group messages (the last carries `0`, not
+  NULL). Restored as-is, those texts would be expected to show no sender —
+  inferred from the schema, not tested on a device.
+
+  *Where the senders went.* The campaign chronicle records 7,311 messages
+  "inserted by converter (Phase B)" from the iPhone's `ChatStorage.sqlite`. That
+  converter dropped `ZGROUPMEMBER` and **re-keyed** the texts (their 32-hex ids
+  match no store, and 10 even appear in two different groups). The 1,069 system
+  messages still match the iPhone store by `key_id`, and their senders agree
+  1,069/1,069 with the earlier merged lineage. The 1,710 texts match the iPhone
+  store only by content — same group, same instant within 1 s, identical text —
+  and each has exactly one candidate there, in both iPhone snapshots.
+
+  *What ships now.* `preflight` reports `message_group_sender_missing`, and
+  `wv.py repair <payload> --backfill-group-senders-from <reference>` fills the
+  sender from a store that still holds it (an Android msgstore or an iPhone
+  `ChatStorage.sqlite`): key match first, then a unique content match; it never
+  overwrites a sender, never guesses between two candidates, never invents a jid
+  row, and counts every case. On a copy of v5 with the iPhone store as
+  reference: **2,742 of 2,779 filled** (1,066 by key, 1,676 by content); 37 stay
+  NULL — 34 have no sender on the iPhone either, 3 name a sender with no jid row
+  in v5. The real-data gate passed both ways: 0 genuine rows touched on v5, and
+  a no-op (0 candidates) on the phone's own store.
+
+  A further 3,895 merged rows hold NULL where the native writer stores `0`
+  (one-to-one chats and own messages); whether the app treats the two
+  differently is unknown, and they are left alone.
 - **An older WhatsApp build.** The behaviour was observed on 2.26.42; an earlier
   build may import differently, after which the phone's native device-transfer
   feature could carry the result forward. Unverified — and side-loading an old

@@ -624,7 +624,136 @@ _PREFLIGHT_CHECKS: Tuple[_Check, ...] = (
             "app-written v5 file."
         ),
     ),
+    _Check(
+        code="message_group_sender_missing",
+        severity=SEV_DEFECT,
+        needs=(
+            ("message", ("from_me", "sender_jid_row_id", "chat_row_id")),
+            ("chat", ("_id", "jid_row_id")),
+            ("jid", ("_id", "server")),
+        ),
+        sql=(
+            "SELECT COUNT(*) FROM message m JOIN chat c ON c._id = m.chat_row_id "
+            "JOIN jid j ON j._id = c.jid_row_id "
+            "WHERE m.from_me = 0 AND m.sender_jid_row_id IS NULL AND j.server = ?"
+        ),
+        params=("g.us",),
+        detail=(
+            "incoming GROUP message(s) with no sender (sender_jid_row_id "
+            "NULL) -- restored as-is they would be expected to show no author. "
+            "WhatsApp's own writer leaves none: the phone's own store "
+            "attributes 446,594 of its 446,595 incoming group messages and "
+            "gives the last one 0, not NULL (measured 2026-11-13). The "
+            "campaign's v5 payload held 2,779, from a converter that re-keyed "
+            "iPhone messages and dropped their ZGROUPMEMBER. No boolean repair: "
+            "the sender has to come from a store that still holds it -- "
+            "wv.py repair <target> --backfill-group-senders-from <the source "
+            "phone's msgstore, or the iPhone's ChatStorage.sqlite>."
+        ),
+    ),
 )
+
+#: What :meth:`Reconciler.backfill_group_senders` reads in the TARGET: which
+#: messages are incoming, which chats are groups, and the text/instant a
+#: content match compares.
+_SENDER_TARGET_NEEDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    (
+        "message",
+        ("_id", "chat_row_id", "from_me", "key_id", "sender_jid_row_id")
+        + ("timestamp", "text_data"),
+    ),
+    ("chat", ("_id", "jid_row_id")),
+    ("jid", ("_id", "raw_string", "server")),
+)
+
+#: The two reference shapes a group sender can be recovered from: an Android
+#: msgstore and an iPhone ChatStorage.sqlite -- ``{kind: {table: columns}}``.
+_SENDER_REFERENCE_SHAPES: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    "android": {
+        "message": ("key_id", "from_me", "chat_row_id", "sender_jid_row_id"),
+        "chat": ("_id", "jid_row_id"),
+        "jid": ("_id", "raw_string"),
+    },
+    "ios": {
+        "ZWAMESSAGE": ("ZSTANZAID", "ZISFROMME", "ZCHATSESSION", "ZGROUPMEMBER"),
+        "ZWACHATSESSION": ("Z_PK", "ZCONTACTJID"),
+        "ZWAGROUPMEMBER": ("Z_PK", "ZMEMBERJID"),
+    },
+}
+
+#: The columns a CONTENT match needs in each reference shape. A reference
+#: without them (an older schema with no text) is matched by key_id only.
+_SENDER_CONTENT_COLUMNS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "android": ("message", ("timestamp", "text_data")),
+    "ios": ("ZWAMESSAGE", ("ZMESSAGEDATE", "ZTEXT")),
+}
+
+#: Candidates: incoming group messages with a NULL sender, plus what a match
+#: compares. The ``?`` binds ``'g.us'``.
+_SENDER_WANT_SQL = (
+    "CREATE TEMP TABLE _wv_sender_want AS SELECT m._id AS mid, "
+    "j.raw_string AS chat, m.key_id AS key_id, m.text_data AS txt, "
+    "m.timestamp AS ts FROM message m "
+    "JOIN chat c ON c._id = m.chat_row_id JOIN jid j ON j._id = c.jid_row_id "
+    "WHERE m.from_me = 0 AND m.sender_jid_row_id IS NULL AND j.server = ?"
+)
+
+#: Stage 1 -- same group, same key_id, incoming. ``sender`` is NULL when the
+#: reference row names nobody (Android ``0``/NULL, iPhone no ZGROUPMEMBER).
+_SENDER_KEY_SQL: Dict[str, str] = {
+    "android": (
+        "INSERT INTO _wv_sender_match (mid, sender, how) "
+        "SELECT w.mid, rj.raw_string, 'key' FROM _wv_sender_want w "
+        "JOIN wv_ref.message rm ON rm.key_id = w.key_id AND rm.from_me = 0 "
+        "JOIN wv_ref.chat rc ON rc._id = rm.chat_row_id "
+        "JOIN wv_ref.jid rcj ON rcj._id = rc.jid_row_id "
+        "AND rcj.raw_string = w.chat "
+        "LEFT JOIN wv_ref.jid rj ON rj._id = rm.sender_jid_row_id "
+        "AND rm.sender_jid_row_id > 0"
+    ),
+    "ios": (
+        "INSERT INTO _wv_sender_match (mid, sender, how) "
+        "SELECT w.mid, gm.ZMEMBERJID, 'key' FROM _wv_sender_want w "
+        "JOIN wv_ref.ZWAMESSAGE m ON m.ZSTANZAID = w.key_id "
+        "AND COALESCE(m.ZISFROMME, 0) = 0 "
+        "JOIN wv_ref.ZWACHATSESSION cs ON cs.Z_PK = m.ZCHATSESSION "
+        "AND cs.ZCONTACTJID = w.chat "
+        "LEFT JOIN wv_ref.ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER"
+    ),
+}
+
+#: Stage 2, only for candidates stage 1 did not reach -- a converter that
+#: RE-KEYED messages leaves content as the only link: same group, same
+#: instant (within 1 s), identical non-empty text, incoming. iPhone dates are
+#: seconds since 2001-01-01 (unix 978307200); Android timestamps are ms.
+_SENDER_CONTENT_SQL: Dict[str, str] = {
+    "android": (
+        "INSERT INTO _wv_sender_match (mid, sender, how) "
+        "SELECT w.mid, rj.raw_string, 'content' FROM _wv_sender_want w "
+        "JOIN wv_ref.jid rcj ON rcj.raw_string = w.chat "
+        "JOIN wv_ref.chat rc ON rc.jid_row_id = rcj._id "
+        "JOIN wv_ref.message rm ON rm.chat_row_id = rc._id AND rm.from_me = 0 "
+        "AND rm.timestamp BETWEEN w.ts - 1000 AND w.ts + 1000 "
+        "AND rm.text_data = w.txt "
+        "LEFT JOIN wv_ref.jid rj ON rj._id = rm.sender_jid_row_id "
+        "AND rm.sender_jid_row_id > 0 "
+        "WHERE w.txt IS NOT NULL AND w.txt <> '' "
+        "AND w.mid NOT IN (SELECT mid FROM _wv_sender_match)"
+    ),
+    "ios": (
+        "INSERT INTO _wv_sender_match (mid, sender, how) "
+        "SELECT w.mid, gm.ZMEMBERJID, 'content' FROM _wv_sender_want w "
+        "JOIN wv_ref.ZWACHATSESSION cs ON cs.ZCONTACTJID = w.chat "
+        "JOIN wv_ref.ZWAMESSAGE m ON m.ZCHATSESSION = cs.Z_PK "
+        "AND COALESCE(m.ZISFROMME, 0) = 0 "
+        "AND m.ZMESSAGEDATE BETWEEN w.ts / 1000.0 - 978307200 - 1 "
+        "AND w.ts / 1000.0 - 978307200 + 1 "
+        "AND m.ZTEXT = w.txt "
+        "LEFT JOIN wv_ref.ZWAGROUPMEMBER gm ON gm.Z_PK = m.ZGROUPMEMBER "
+        "WHERE w.txt IS NOT NULL AND w.txt <> '' "
+        "AND w.mid NOT IN (SELECT mid FROM _wv_sender_match)"
+    ),
+}
 
 #: ``message_media`` column-level NULL check, run separately because its
 #: column list is discovered from the target rather than declared.
@@ -941,6 +1070,44 @@ class RepairReport:
     media_columns_unmappable: List[str] = field(default_factory=list)
     sort_ids_renumbered: int = 0
     tool_indexes_stripped: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SenderBackfillReport:
+    """What :meth:`Reconciler.backfill_group_senders` did, case by case.
+
+    Every candidate lands in exactly one bucket, so the counters always sum
+    to :attr:`candidates`: nothing is skipped silently.
+
+    Attributes:
+        reference_kind: ``"android"`` or ``"ios"``.
+        candidates: Incoming group messages whose sender was NULL.
+        filled_by_key: Filled from a reference row with the same key_id.
+        filled_by_content: Filled from the ONE reference row with the same
+            group, instant (within 1 s) and text -- for re-keyed messages.
+        no_match: No reference row matched at all.
+        reference_without_sender: The matching reference row names nobody
+            either.
+        ambiguous: More than one possible sender (two content matches, key
+            matches naming different senders, or a sender whose raw_string
+            maps to more than one jid row here) -- left NULL, not guessed.
+        sender_jid_absent: The reference names a sender this store has no
+            jid row for. A jid row is never fabricated.
+    """
+
+    reference_kind: str
+    candidates: int = 0
+    filled_by_key: int = 0
+    filled_by_content: int = 0
+    no_match: int = 0
+    reference_without_sender: int = 0
+    ambiguous: int = 0
+    sender_jid_absent: int = 0
+
+    @property
+    def filled(self) -> int:
+        """Senders written, by either match."""
+        return self.filled_by_key + self.filled_by_content
 
 
 # ---------------------------------------------------------------------------
@@ -2629,6 +2796,179 @@ class Reconciler:
             self._conn.rollback()
             raise
         return report
+
+    # -- restorability: group-sender backfill from a reference store --------
+
+    @classmethod
+    def sender_reference_kind(cls, reference_path: str) -> str:
+        """``"android"`` or ``"ios"`` for a usable sender reference.
+
+        Opens the file read-only and closes it again; the CLI calls this
+        before any repair runs, so an unusable reference fails first.
+
+        Raises:
+            ValueError: If the file is neither shape.
+            sqlite3.Error: If it cannot be opened or is not a database.
+        """
+        conn = sqlite3.connect(
+            cls._readonly_uri(Path(reference_path).resolve()), uri=True
+        )
+        try:
+            return cls._detect_sender_reference(conn, "main")[0]
+        finally:
+            conn.close()
+
+    @classmethod
+    def _detect_sender_reference(
+        cls, conn: sqlite3.Connection, schema: str
+    ) -> Tuple[str, bool]:
+        """``(kind, can_match_by_content)`` for the database in ``schema``.
+
+        Args:
+            conn: Connection holding the reference.
+            schema: ``"main"`` or the ``ATTACH`` alias -- a literal, never
+                caller input.
+
+        Raises:
+            ValueError: If the reference is neither shape.
+        """
+
+        def has(table: str, columns: Tuple[str, ...]) -> bool:
+            present = {
+                r[1]
+                for r in conn.execute(
+                    "PRAGMA %s.table_info(%s)" % (schema, cls._q(table))
+                )
+            }
+            return set(columns) <= present
+
+        for kind, shape in _SENDER_REFERENCE_SHAPES.items():
+            if all(has(table, columns) for table, columns in shape.items()):
+                return kind, has(*_SENDER_CONTENT_COLUMNS[kind])
+        raise ValueError(
+            "the reference is neither an Android msgstore (message/chat/jid "
+            "with sender_jid_row_id) nor an iPhone ChatStorage "
+            "(ZWAMESSAGE/ZWACHATSESSION/ZWAGROUPMEMBER)"
+        )
+
+    def backfill_group_senders(self, reference_path: str) -> SenderBackfillReport:
+        """Fill NULL senders of incoming group messages from a reference store.
+
+        Measured 2026-11-13 on the campaign's v5 payload: 2,779 merged
+        incoming group messages had ``sender_jid_row_id IS NULL`` -- the
+        phone's own store has 0 -- because the converter that brought the
+        iPhone's messages in dropped ``ZGROUPMEMBER``, and re-keyed 1,710 of
+        them. Both iPhone snapshots still hold the senders.
+
+        Matching, per candidate (an incoming message in a ``g.us`` chat with
+        a NULL sender):
+
+        1. **key** -- same group and key_id in the reference;
+        2. **content** -- only if (1) found nothing: same group, same
+           instant within 1 s, identical non-empty text, and exactly ONE
+           reference row (two candidates are ambiguous, never a coin flip).
+
+        The sender is written only when it is unambiguous, the reference
+        actually names one, and this store already has exactly one jid row
+        with that raw_string -- a jid row is never fabricated. Only NULL
+        senders are written; an existing sender is never overwritten, so the
+        repair is idempotent. Every outcome is counted in the report.
+
+        Args:
+            reference_path: An Android msgstore or an iPhone
+                ChatStorage.sqlite. Attached read-only and detached again.
+
+        Returns:
+            :class:`SenderBackfillReport`.
+
+        Raises:
+            ValueError: On a read-only handle, a target lacking a column
+                this needs, or an unrecognised reference.
+        """
+        self._require_writable("backfill_group_senders")
+        missing = self._missing_requirements(_SENDER_TARGET_NEEDS)
+        if missing:
+            raise ValueError(
+                "cannot backfill group senders: target lacks %s" % ", ".join(missing)
+            )
+        self._conn.execute(
+            "ATTACH DATABASE ? AS wv_ref",
+            (self._readonly_uri(Path(reference_path).resolve()),),
+        )
+        try:
+            kind, by_content = self._detect_sender_reference(self._conn, "wv_ref")
+            report = SenderBackfillReport(reference_kind=kind)
+            self._conn.execute(_SENDER_WANT_SQL, ("g.us",))
+            self._conn.execute(
+                "CREATE TEMP TABLE _wv_sender_match (mid INTEGER, sender TEXT, how TEXT)"
+            )
+            self._conn.execute(_SENDER_KEY_SQL[kind])
+            if by_content:
+                self._conn.execute(_SENDER_CONTENT_SQL[kind])
+            self._resolve_group_senders(report)
+            self._conn.commit()
+            return report
+        except Exception:
+            self._conn.rollback()
+            raise
+        finally:
+            for table in ("_wv_sender_want", "_wv_sender_match", "_wv_sender_name"):
+                self._conn.execute("DROP TABLE IF EXISTS temp.%s" % table)
+            self._conn.execute("DETACH DATABASE wv_ref")
+
+    def _resolve_group_senders(self, report: SenderBackfillReport) -> None:
+        """Turn the collected matches into writes, counting every case."""
+        report.candidates = self._conn.execute(
+            "SELECT COUNT(*) FROM temp._wv_sender_want"
+        ).fetchone()[0]
+        found: Dict[int, Tuple[str, List[Optional[str]]]] = {}
+        for mid, sender, how in self._conn.execute(
+            "SELECT mid, sender, how FROM temp._wv_sender_match ORDER BY mid"
+        ):
+            found.setdefault(mid, (how, []))[1].append(sender)
+        report.no_match = report.candidates - len(found)
+
+        # one set-based lookup: name -> jid row ids in THIS store
+        self._conn.execute("CREATE TEMP TABLE _wv_sender_name (name TEXT PRIMARY KEY)")
+        self._conn.executemany(
+            "INSERT INTO temp._wv_sender_name (name) VALUES (?)",
+            [
+                (name,)
+                for name in sorted({s for _how, ss in found.values() for s in ss if s})
+            ],
+        )
+        jid_ids: Dict[str, List[int]] = {}
+        for name, jid_id in self._conn.execute(
+            "SELECT n.name, j._id FROM temp._wv_sender_name n "
+            "JOIN jid j ON j.raw_string = n.name"
+        ):
+            jid_ids.setdefault(name, []).append(jid_id)
+
+        writes: List[Tuple[int, int]] = []
+        for mid, (how, named_rows) in found.items():
+            named = {s for s in named_rows if s}
+            if (how == "content" and len(named_rows) > 1) or len(named) > 1:
+                report.ambiguous += 1
+                continue
+            if not named:
+                report.reference_without_sender += 1
+                continue
+            ids = jid_ids.get(named.pop(), [])
+            if not ids:
+                report.sender_jid_absent += 1
+            elif len(ids) > 1:
+                report.ambiguous += 1
+            else:
+                writes.append((ids[0], mid))
+                if how == "key":
+                    report.filled_by_key += 1
+                else:
+                    report.filled_by_content += 1
+        self._conn.executemany(
+            "UPDATE message SET sender_jid_row_id = ? "
+            "WHERE _id = ? AND sender_jid_row_id IS NULL",
+            writes,
+        )
 
     def _repair_dedupe_jids(self, report: RepairReport) -> None:
         """Run :meth:`deduplicate_jids` and attach its report."""

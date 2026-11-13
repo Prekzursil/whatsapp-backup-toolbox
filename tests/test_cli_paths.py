@@ -1454,6 +1454,74 @@ class TestRepairCommand:
                 "AND name LIKE 'idx_%'").fetchone()[0]
         assert left == 0
 
+    @staticmethod
+    def _sender_stores(tmp_path):
+        """A target with one unattributed incoming group message, and a
+        reference store that still knows who sent it."""
+        target, reference = tmp_path / "target.db", tmp_path / "reference.db"
+        for path, sender in ((target, None), (reference, 2)):
+            with contextlib.closing(sqlite3.connect(str(path))) as con:
+                con.executescript(MSGSTORE_SCHEMA)
+                con.execute(
+                    "INSERT INTO jid (_id, user, server, raw_string) "
+                    "VALUES (1, '1234-5678', 'g.us', '1234-5678@g.us')")
+                con.execute(
+                    "INSERT INTO jid (_id, user, server, raw_string) "
+                    "VALUES (2, '111', 'lid', '111@lid')")
+                con.execute("INSERT INTO chat (_id, jid_row_id) VALUES (1, 1)")
+                con.execute(
+                    "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                    "sender_jid_row_id, timestamp, message_type, text_data) "
+                    "VALUES (1, 1, 0, 'KG1', ?, 1700000000000, 0, 'hello')",
+                    (sender,))
+                con.commit()
+        return target, reference
+
+    def test_repair_backfills_group_senders_from_a_reference(
+            self, tmp_path, capsys):
+        """Preflight names the gap; the reference fills it; the counts add up."""
+        target, reference = self._sender_stores(tmp_path)
+        assert wv.main(["preflight", str(target)]) == 0
+        assert "DEFECT: message_group_sender_missing (1)" in (
+            capsys.readouterr().out)
+
+        rc = wv.main(["repair", str(target),
+                      "--backfill-group-senders-from", str(reference)])
+        out = capsys.readouterr().out
+        assert rc == 0  # a sender reference alone is a valid request
+        assert ("group senders backfilled: 1 of 1 (reference: android; "
+                "by key 1, by content 0)") in out
+        assert ("left unattributed: no match 0, reference has no sender 0, "
+                "ambiguous 0, sender not in this store 0") in out
+        with contextlib.closing(sqlite3.connect(str(target))) as probe:
+            assert probe.execute(
+                "SELECT sender_jid_row_id FROM message WHERE _id = 1"
+            ).fetchone() == (2,)
+
+    def test_an_unusable_sender_reference_is_refused_before_any_repair(
+            self, tmp_path, capsys):
+        """Named error, no traceback, and the target untouched by the others."""
+        target, _reference = self._sender_stores(tmp_path)
+        before = _sha256(target)
+        missing = tmp_path / "absent.db"
+        rc = wv.main(["repair", str(target), "--dedupe-jids",
+                      "--backfill-group-senders-from", str(missing)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "cannot use %s as a sender reference" % missing in captured.err
+        assert "Traceback" not in captured.err
+        assert _sha256(target) == before  # --dedupe-jids never ran either
+        assert not missing.exists()  # a read-only open creates nothing
+
+        notes = tmp_path / "notes.db"
+        with contextlib.closing(sqlite3.connect(str(notes))) as con:
+            con.execute("CREATE TABLE notes (body TEXT)")
+        rc = wv.main(["repair", str(target),
+                      "--backfill-group-senders-from", str(notes)])
+        assert rc == 1
+        assert "neither an Android msgstore" in capsys.readouterr().err
+        assert _sha256(target) == before
+
     def test_strip_tool_indexes_names_what_it_dropped(self, tmp_path, capsys):
         """Leftovers from an older run are reported, then removed, by name."""
         store = make_msgstore(tmp_path / "leftover.db")

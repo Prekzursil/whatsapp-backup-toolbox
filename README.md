@@ -266,6 +266,22 @@ found it; leftovers from an older run, or a store this tool created itself, are
 reported by `preflight` as `tool_indexes_present` and removed by
 `--strip-tool-indexes` (included in `--all`).
 
+```bash
+# restore the sender of incoming group messages that lost it in a merge
+python wv.py repair payload.db --all \
+    --backfill-group-senders-from ChatStorage.sqlite   # or the source phone's msgstore
+```
+
+A merge can lose who said what in a group: the campaign's v5 payload held 2,779
+incoming group messages with no sender, from a converter that dropped the
+iPhone's `ZGROUPMEMBER` and re-keyed the texts. `preflight` reports them as
+`message_group_sender_missing`; this option fills them from a store that still
+holds the sender — key match first, then a unique content match (same group,
+same instant within 1 s, identical text). It never overwrites a sender, never
+picks between two candidates and never invents a contact; every case is counted.
+Measured on a copy of v5 with the iPhone store: 2,742 of 2,779 filled, 37 left
+NULL with the reason for each, and no row the phone wrote touched.
+
 ### 8. Check a backup's integrity seal (keyless)
 
 ```bash

@@ -956,6 +956,19 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
   stubs into proper system rows would be a guess about both the event's meaning
   and the app's rendering, and is not done.
 
+  *Since decompiled (14.11.2026, owner decision: detect now, research first).*
+  The app's per-message lookup (`GET_SYSTEM_MESSAGE`) returns -1 for a missing
+  row instead of failing; the conversation views do not join
+  `message_system`; native type-7 rows carry `lookup_tables = 0`, the stubs
+  `NULL`. Several action types are legible from the app's own query names
+  (12/124/127/144 "added me", 20/123 "joined via invite link", 19/67/146
+  encryption notices, 61/69 business-state changes). The code that builds a
+  system message for display was not located — it reads through a generic
+  table registry — so what the screen shows for a stub stays **not checked**,
+  and nothing is converted. `wv.py preflight` now reports the stubs as
+  `message_system_row_missing` (DEFECT, no repair): 1,884 on the current
+  candidate payload, 0 on the phone's own store.
+
   A further 3,895 merged rows hold NULL where the native writer stores `0`
   (one-to-one chats and own messages); whether the app treats the two
   differently is unknown, and they are left alone.

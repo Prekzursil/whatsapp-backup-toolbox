@@ -931,6 +931,7 @@ _PROOF_SCRATCH = ("_wv_accept", "_wv_entry_ok", "_wv_kept", "_wv_miss")
 #: column list is discovered from the target rather than declared.
 _MEDIA_NULL_CODE = "message_media_null_in_populated_column"
 _TOOL_INDEX_CODE = "tool_indexes_present"
+_BARE_SYSTEM_CODE = "message_system_row_missing"
 
 #: Codes whose severity is :data:`SEV_BLOCKER`. Derived, never re-listed, so
 #: it cannot drift from :data:`_PREFLIGHT_CHECKS`. Used by
@@ -2510,6 +2511,7 @@ class Reconciler:
                 )
         self._preflight_media_nulls(report)
         self._preflight_tool_indexes(report)
+        self._preflight_bare_system_messages(report)
         return report
 
     def _preflight_tool_indexes(self, report: PreflightReport) -> None:
@@ -2547,6 +2549,96 @@ class Reconciler:
                     repair="strip_tool_indexes",
                 )
             )
+
+    def _preflight_bare_system_messages(self, report: PreflightReport) -> None:
+        """Report system messages (type 7) with no row in any ``message_system*`` table.
+
+        WhatsApp's own writer never leaves one: the phone's own store holds
+        42,673 type-7 messages and every one has a row in one of its 34
+        ``message_system*`` tables (measured 2026-11-14). The campaign's v5
+        payload held 1,884 without one -- iPhone group events a converter
+        imported as bare stubs. The per-message lookup in 2.26.42.74 returns
+        -1 for such a row instead of failing, but what the conversation screen
+        shows for it was not traced, so this is a DEFECT, not a blocker. No
+        repair: the event's type and details would have to be guessed.
+
+        Args:
+            report: Report to append to (mutated in place).
+        """
+        missing = self._missing_requirements((("message", ("_id", "message_type")),))
+        system = 0
+        if not missing:
+            system = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM message WHERE message_type = 7"
+                ).fetchone()[0]
+            )
+        tables = self._system_detail_tables() if system else []
+        if missing or (system and not tables):
+            report.counts[_BARE_SYSTEM_CODE] = -1
+            report.findings.append(
+                PreflightFinding(
+                    code=_BARE_SYSTEM_CODE,
+                    severity=SEV_NOT_CHECKED,
+                    count=-1,
+                    detail="not checked: "
+                    + (
+                        "target lacks %s" % ", ".join(missing)
+                        if missing
+                        else "the target holds system messages but no "
+                        "message_system* table to look them up in"
+                    ),
+                    repair="",
+                )
+            )
+            return
+        count = 0
+        if system:
+            # NOT IN over a UNION, every branch NULL-filtered: one NULL
+            # message_row_id would otherwise turn every comparison to NULL
+            # and hide every stub.
+            union = " UNION ".join(
+                "SELECT message_row_id FROM %s WHERE message_row_id IS NOT NULL"
+                % self._q(table)  # nosec B608 - table name quoted via _q
+                for table in tables
+            )
+            count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM message WHERE message_type = 7 "
+                    "AND _id NOT IN (%s)" % union  # nosec B608 - names via _q
+                ).fetchone()[0]
+            )
+        report.counts[_BARE_SYSTEM_CODE] = count
+        if count:
+            report.findings.append(
+                PreflightFinding(
+                    code=_BARE_SYSTEM_CODE,
+                    severity=SEV_DEFECT,
+                    count=count,
+                    detail=(
+                        "system messages (type 7) with no row in any "
+                        "message_system* table. WhatsApp's own writer never "
+                        "leaves one: the phone's own store has 0 of 42,673 "
+                        "(measured 2026-11-14). The campaign's v5 payload held "
+                        "1,884, all iPhone group events a converter imported "
+                        "without their system row. What the app shows for one "
+                        "is not established. No repair: the event's type and "
+                        "details would have to be guessed."
+                    ),
+                    repair="",
+                )
+            )
+
+    def _system_detail_tables(self) -> List[str]:
+        """``message_system*`` tables that carry a ``message_row_id`` column."""
+        return [
+            name
+            for (name,) in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name GLOB 'message_system*' ORDER BY name"
+            ).fetchall()
+            if "message_row_id" in self._columns(self._conn, name)
+        ]
 
     def _preflight_media_nulls(self, report: PreflightReport) -> None:
         """Add the ``message_media`` NULL-vs-sentinel finding to ``report``.

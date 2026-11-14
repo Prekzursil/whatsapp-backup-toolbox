@@ -998,10 +998,11 @@ def test_preflight_is_silent_on_every_native_normal_state(tmp_path):
     assert report.restorable is True
     assert report.not_checked == []
     assert set(report.counts.values()) == {0}, report.counts
-    # 10 declared checks + the media-NULL and tool-index checks. A literal,
-    # not a derivation from _PREFLIGHT_CHECKS: both sides of a derivation move
-    # together, so it would not notice a check being deleted.
-    assert len(report.counts) == 12
+    # 10 declared checks + the media-NULL, tool-index and bare-system-message
+    # checks. A literal, not a derivation from _PREFLIGHT_CHECKS: both sides
+    # of a derivation move together, so it would not notice a check being
+    # deleted.
+    assert len(report.counts) == 13
 
 
 def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
@@ -1041,6 +1042,12 @@ def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
             msg_row(9, 100, "KEY-D9", sender_jid=1, sort_id=0),
             # NULL receipt_server_timestamp where native writes -1
             msg_row(10, 100, "KEY-DA", sender_jid=1, receipt_server_timestamp=None),
+            # a system table with no row for the type-7 message 4: a bare stub
+            (
+                "CREATE TABLE message_system "
+                "(message_row_id INTEGER PRIMARY KEY, action_type INTEGER)",
+                (),
+            ),
         ),
     )
     rec = opened(path)
@@ -1062,6 +1069,7 @@ def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
         "message_media_null_in_populated_column": 2,
         "tool_indexes_present": 0,
         "message_group_sender_missing": 0,
+        "message_system_row_missing": 1,
     }
     by_code = {f.code: f for f in report.findings}
     assert set(by_code) == {
@@ -1072,6 +1080,7 @@ def test_preflight_reports_each_defect_class_at_its_measured_shape(tmp_path):
         "message_receipt_server_timestamp_null",
         "jid_raw_string_blank",
         "message_media_null_in_populated_column",
+        "message_system_row_missing",
     }
     assert all(f.severity == SEV_DEFECT for f in report.findings)
     assert report.blockers == []
@@ -1155,6 +1164,7 @@ def test_preflight_reports_not_checked_rather_than_a_silent_pass(tmp_path):
         "message_sort_id_zero",
         "message_receipt_server_timestamp_null",
         "message_group_sender_missing",
+        "message_system_row_missing",
     }
     for code, finding in not_checked.items():
         assert finding.count == -1, code
@@ -1463,6 +1473,7 @@ def test_repair_everything_clears_every_repairable_class(tmp_path):
         "message_media_null_in_populated_column": 2,
         "tool_indexes_present": 0,
         "message_group_sender_missing": 0,
+        "message_system_row_missing": 0,
     }
 
     assert report.applied == [name for name, _needs in _repair_names()]
@@ -2186,6 +2197,7 @@ def test_repairs_and_checks_cross_reference_each_other(clean_db):
         rec.close()
     flags = {name for name, _needs in _repair_names()}
     from Utility.reconciler import (
+        _BARE_SYSTEM_CODE,
         _MEDIA_NULL_CODE,
         _PREFLIGHT_CHECKS,
         _TOOL_INDEX_CODE,
@@ -2201,6 +2213,7 @@ def test_repairs_and_checks_cross_reference_each_other(clean_db):
     assert set(report.counts) == {c.code for c in _PREFLIGHT_CHECKS} | {
         _MEDIA_NULL_CODE,
         _TOOL_INDEX_CODE,
+        _BARE_SYSTEM_CODE,
     }
 
 
@@ -4121,3 +4134,103 @@ def test_a_proof_survives_scratch_left_by_an_interrupted_one(tmp_path):
     finally:
         rec.close()
     assert left == []
+
+
+# ===========================================================================
+# 13. Bare system messages -- type 7 with no message_system* row
+# ===========================================================================
+#
+# Measured 14.11.2026: the phone's own store holds 42,673 type-7 (system)
+# messages and every one has a row in one of its 34 message_system* tables;
+# the v5 payload holds 1,884 without one -- iPhone group events a converter
+# imported as bare stubs. Whether the app minds is not established, so this
+# is a DEFECT with no repair: the event type would have to be guessed.
+
+SYSTEM_TABLES = """
+CREATE TABLE message_system (
+    message_row_id INTEGER PRIMARY KEY, action_type INTEGER NOT NULL);
+CREATE TABLE message_system_value_change (
+    message_row_id INTEGER PRIMARY KEY, old_data TEXT);
+CREATE TABLE message_system_extra (_id INTEGER PRIMARY KEY, message_row_id INTEGER);
+CREATE TABLE message_systemic_notes (body TEXT);
+"""
+
+BARE = "message_system_row_missing"
+
+
+def _system_store(tmp_path, rows, schema=REPAIR_SCHEMA + SYSTEM_TABLES):
+    return build(
+        tmp_path / "system.db",
+        schema,
+        (jid_row(5, GROUP, server="g.us"), chat_row(100, 5, "Group")) + tuple(rows),
+    )
+
+
+def _preflight_of(path):
+    rec = Reconciler(path, read_only=True)
+    try:
+        return rec.preflight()
+    finally:
+        rec.close()
+
+
+def _finding(report, code):
+    return [f for f in report.findings if f.code == code]
+
+
+def test_preflight_counts_system_messages_with_no_system_row(tmp_path):
+    """A row in ANY message_system* table counts; a NULL pointer never hides one."""
+    path = _system_store(
+        tmp_path,
+        (
+            msg_row(1, 100, "S1", message_type=7),  # message_system row
+            msg_row(2, 100, "S2", message_type=7),  # only a detail-table row
+            msg_row(3, 100, "S3", message_type=7),  # bare
+            msg_row(4, 100, "S4", message_type=7),  # bare
+            msg_row(5, 100, "T5", message_type=0),  # not a system message
+            ("INSERT INTO message_system VALUES (1, 1)", ()),
+            ("INSERT INTO message_system_value_change VALUES (2, 'x')", ()),
+            # a NULL pointer: NOT IN (... NULL ...) would make every row unknown
+            ("INSERT INTO message_system_extra (message_row_id) VALUES (NULL)", ()),
+        ),
+    )
+    report = _preflight_of(path)
+    assert report.counts[BARE] == 2
+    (finding,) = _finding(report, BARE)
+    assert (finding.severity, finding.count, finding.repair) == (SEV_DEFECT, 2, "")
+    assert "42,673" in finding.detail and "1,884" in finding.detail
+
+
+def test_a_store_without_system_messages_reports_zero(tmp_path):
+    """Nothing to compare is not a gap: no type-7 rows means 0, not NOT-CHECKED."""
+    path = _system_store(
+        tmp_path, (msg_row(1, 100, "T1"),), schema=REPAIR_SCHEMA
+    )
+    report = _preflight_of(path)
+    assert report.counts[BARE] == 0
+    assert _finding(report, BARE) == []
+
+
+def test_system_messages_without_any_system_table_are_not_checked(tmp_path):
+    """Type-7 rows but no message_system* table: nothing to measure against."""
+    path = _system_store(
+        tmp_path, (msg_row(1, 100, "S1", message_type=7),), schema=REPAIR_SCHEMA
+    )
+    report = _preflight_of(path)
+    assert report.counts[BARE] == -1
+    (finding,) = _finding(report, BARE)
+    assert finding.severity == SEV_NOT_CHECKED
+    assert "no message_system" in finding.detail
+
+
+def test_a_message_table_without_message_type_is_not_checked(tmp_path):
+    path = _system_store(
+        tmp_path,
+        (),
+        schema=REPAIR_SCHEMA.replace("    message_type INTEGER,\n", "", 1)
+        + SYSTEM_TABLES,
+    )
+    report = _preflight_of(path)
+    assert report.counts[BARE] == -1
+    (finding,) = _finding(report, BARE)
+    assert "target lacks message.message_type" in finding.detail

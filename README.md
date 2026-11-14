@@ -230,7 +230,9 @@ contacts on a guess — and a check whose inputs are missing reports
 `NOT-CHECKED` rather than `0`.
 
 The payload is opened through a `?mode=ro` URI, so inspecting it cannot change
-it. That matters: the ordinary `Reconciler` constructor adds four merge indexes,
+it — and with `immutable=1` whenever that hides nothing, so it cannot create a
+file beside it either (plain `mode=ro` leaves `-wal`/`-shm` next to a WAL-mode
+database; measured 2026-11-14 in an archive folder). That matters: the ordinary `Reconciler` constructor adds four merge indexes,
 which moves the file's bytes — and therefore the md5 seal of any container built
 from it. Measured on a 726,773,760-byte archive: `preflight` left its sha256,
 size and mtime identical while reporting 48 duplicate `raw_string` groups and 10
@@ -244,8 +246,11 @@ python wv.py repair payload.db --all          # read them first
 ```
 
 Every repair is off by default and must be named; `repair` with no flags is a
-usage error that changes nothing. **Copy the file first** — these archives are
-records of last resort. Measured on a copy of that same archive: 48/48 groups
+usage error that changes nothing, and `repair` refuses a target that does not
+exist or holds none of the msgstore tables (it never creates one — swapped
+paths once turned an iPhone `ChatStorage.sqlite` into a msgstore). An
+interrupted repair is rolled back, not half-committed. **Copy the file first** —
+these archives are records of last resort. Measured on a copy of that same archive: 48/48 groups
 collapsed, 48 `jid` rows removed, 1,938 referrers re-pointed across 112
 discovered pointer columns, 615,235 `message` rows before and after, and
 afterwards zero pointers at a removed row. The app's own
@@ -276,11 +281,16 @@ A merge can lose who said what in a group: the campaign's v5 payload held 2,779
 incoming group messages with no sender, from a converter that dropped the
 iPhone's `ZGROUPMEMBER` and re-keyed the texts. `preflight` reports them as
 `message_group_sender_missing`; this option fills them from a store that still
-holds the sender — key match first, then a unique content match (same group,
-same instant within 1 s, identical text). It never overwrites a sender, never
-picks between two candidates and never invents a contact; every case is counted.
-Measured on a copy of v5 with the iPhone store: 2,742 of 2,779 filled, 37 left
-NULL with the reason for each, and no row the phone wrote touched.
+holds the sender — key match first, then a content match that must be
+one-to-one (same group, same instant within 1 s, identical text). It never
+overwrites a sender, never picks between two candidates, never invents a
+contact, and never attributes a message whose reference row another message
+here already owns; every case is counted. Measured on a copy of v5 with the
+iPhone store: 1,067 of 2,779 filled, 3 left NULL (sender not in v5), and
+**1,709 reported as re-keyed duplicates** — the merge holds each of those
+messages twice, once under its original iPhone id. No row the phone wrote was
+touched. (An earlier version reported 2,742 filled: 1,676 of those fills had
+put an author on a duplicate.)
 
 ### 8. Check a backup's integrity seal (keyless)
 

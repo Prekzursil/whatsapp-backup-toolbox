@@ -59,7 +59,7 @@ import tempfile
 import traceback
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import quote
+from Utility.sqlite_uri import read_only_uri as _shared_read_only_uri
 
 #: Number of hex characters in a WhatsApp crypt15 E2E password (32 bytes).
 E2E_KEY_HEX_CHARS = 64
@@ -689,14 +689,17 @@ def assert_sqlite_bytes(data: bytes, what: str = "decrypted payload") -> bytes:
 def read_only_uri(path: str) -> str:
     """Return a ``file:`` URI that opens *path* read-only.
 
+    Delegates to :func:`Utility.sqlite_uri.read_only_uri`: plain ``?mode=ro``
+    still creates ``-wal``/``-shm`` beside a WAL-mode database, so the URI
+    adds ``immutable=1`` whenever that cannot hide data.
+
     Args:
         path: Path to an existing database.
 
     Returns:
         A URI suitable for ``sqlite3.connect(..., uri=True)``.
     """
-    absolute = os.path.abspath(path).replace(os.sep, "/")
-    return "file:" + quote(absolute, safe="/:") + "?mode=ro"
+    return _shared_read_only_uri(path)
 
 
 def list_store_objects(path: str) -> List[str]:

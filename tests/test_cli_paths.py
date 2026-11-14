@@ -1492,7 +1492,10 @@ class TestRepairCommand:
         assert ("group senders backfilled: 1 of 1 (reference: android; "
                 "by key 1, by content 0)") in out
         assert ("left unattributed: no match 0, reference has no sender 0, "
-                "ambiguous 0, sender not in this store 0") in out
+                "ambiguous 0, sender not in this store 0, would duplicate a "
+                "message key 0") in out
+        assert ("look like re-keyed duplicates of a message already in this "
+                "store: 0") in out
         with contextlib.closing(sqlite3.connect(str(target))) as probe:
             assert probe.execute(
                 "SELECT sender_jid_row_id FROM message WHERE _id = 1"
@@ -1522,6 +1525,104 @@ class TestRepairCommand:
         assert "neither an Android msgstore" in capsys.readouterr().err
         assert _sha256(target) == before
 
+    IOS_SCHEMA = """
+    CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID VARCHAR);
+    CREATE TABLE ZWAGROUPMEMBER (Z_PK INTEGER PRIMARY KEY, ZMEMBERJID VARCHAR);
+    CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER,
+        ZGROUPMEMBER INTEGER, ZISFROMME INTEGER, ZSTANZAID VARCHAR,
+        ZMESSAGEDATE TIMESTAMP, ZTEXT VARCHAR);
+    """
+
+    def test_repair_refuses_a_target_that_is_not_a_msgstore(
+            self, tmp_path, capsys):
+        """Swapped paths must not turn an iPhone ChatStorage into a msgstore."""
+        chat = tmp_path / "ChatStorage.sqlite"
+        with contextlib.closing(sqlite3.connect(str(chat))) as con:
+            con.executescript(self.IOS_SCHEMA)
+        payload, _reference = self._sender_stores(tmp_path)
+        before = _sha256(chat)
+        rc = wv.main(["repair", str(chat),
+                      "--backfill-group-senders-from", str(payload)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "not a msgstore" in captured.err
+        assert "Traceback" not in captured.err
+        assert _sha256(chat) == before
+
+    def test_repair_on_a_missing_target_creates_nothing(self, tmp_path, capsys):
+        missing = tmp_path / "absent.db"
+        assert wv.main(["repair", str(missing), "--all"]) == 1
+        assert "does not exist" in capsys.readouterr().err
+        assert not missing.exists()
+
+    def test_a_damaged_sender_reference_is_refused_before_any_repair(
+            self, tmp_path, capsys):
+        """A damaged page passed the schema-only check; quick_check catches it."""
+        target, _reference = self._sender_stores(tmp_path)
+        damaged = tmp_path / "damaged.sqlite"
+        with contextlib.closing(sqlite3.connect(str(damaged))) as con:
+            con.executescript(self.IOS_SCHEMA)
+            con.executemany(
+                "INSERT INTO ZWAMESSAGE (ZSTANZAID, ZTEXT) VALUES (?, ?)",
+                [("S%d" % i, "x" * 50) for i in range(40)])
+            con.commit()
+            page_size = con.execute("PRAGMA page_size").fetchone()[0]
+            root = con.execute(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'ZWAMESSAGE'"
+            ).fetchone()[0]
+        with open(str(damaged), "r+b") as handle:
+            handle.seek((root - 1) * page_size)
+            handle.write(b"\x00" * page_size)
+        before = _sha256(target)
+        rc = wv.main(["repair", str(target), "--all",
+                      "--backfill-group-senders-from", str(damaged)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "cannot use %s as a sender reference" % damaged in captured.err
+        assert _sha256(target) == before  # --all never ran
+
+    def test_a_backfill_that_fails_after_the_repairs_says_they_were_applied(
+            self, tmp_path, capsys):
+        """No silent half-success: the report prints, and the error names both."""
+        _target, reference = self._sender_stores(tmp_path)
+        noserver = tmp_path / "noserver.db"
+        with contextlib.closing(sqlite3.connect(str(noserver))) as con:
+            con.executescript(
+                "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);"
+                "CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER);"
+                "CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id "
+                "INTEGER, from_me INTEGER, key_id TEXT, sender_jid_row_id "
+                "INTEGER, status INTEGER, timestamp INTEGER, text_data TEXT);"
+                "CREATE TABLE message_media (message_row_id INTEGER PRIMARY KEY);"
+                "INSERT INTO message VALUES (1, 1, 0, 'K1', NULL, 1, 1, 't');")
+        rc = wv.main(["repair", str(noserver), "--normalise-inbound-status",
+                      "--backfill-group-senders-from", str(reference)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "applied: normalise_inbound_status" in captured.out
+        assert "inbound statuses normalised: 1" in captured.out
+        assert "target lacks jid.server" in captured.err
+        assert "the repairs listed above WERE applied" in captured.err
+
+    def test_a_close_that_fails_after_the_repairs_still_reports_them(
+            self, tmp_path, capsys, monkeypatch):
+        """A blocked index cleanup is an error -- after the report, not instead."""
+        store = _dup_store(tmp_path / "blocked.db")
+        original = wv.Reconciler.close
+
+        def blocked_close(self):
+            original(self)
+            raise sqlite3.OperationalError(
+                "could not drop this tool's merge index(es) -- run: "
+                "wv.py repair X --strip-tool-indexes")
+
+        monkeypatch.setattr(wv.Reconciler, "close", blocked_close)
+        rc = wv.main(["repair", str(store), "--dedupe-jids"])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "applied: dedupe_jids" in captured.out
+        assert "--strip-tool-indexes" in captured.err
+
     def test_strip_tool_indexes_names_what_it_dropped(self, tmp_path, capsys):
         """Leftovers from an older run are reported, then removed, by name."""
         store = make_msgstore(tmp_path / "leftover.db")
@@ -1536,7 +1637,7 @@ class TestRepairCommand:
         assert wv.main(["repair", str(store), "--strip-tool-indexes"]) == 0
         out = capsys.readouterr().out
         assert "tool indexes stripped: 1" in out
-        assert "  idx_jid_raw_string" in out
+        assert "tool indexes stripped (names): idx_jid_raw_string" in out
         with contextlib.closing(sqlite3.connect(str(store))) as probe:
             left = probe.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "

@@ -303,7 +303,9 @@ def cmd_decrypt(args) -> int:
     return _EXIT_OK
 
 
-def _open_target(target: str, read_only: bool = False) -> Reconciler:
+def _open_target(
+    target: str, read_only: bool = False, bootstrap: bool = True
+) -> Reconciler:
     """Open the canonical target store, naming the path on failure.
 
     ``reconcile`` / ``gaps`` / ``verify`` / ``preflight`` / ``repair`` all
@@ -318,10 +320,13 @@ def _open_target(target: str, read_only: bool = False) -> Reconciler:
             default constructor adds four merge indexes, which changes the
             file's bytes and therefore the md5 seal of any container built
             from it.
+        bootstrap: Forwarded to :class:`Reconciler`. ``repair`` passes
+            ``False``: it repairs an existing payload and must never create
+            one -- least of all inside an iPhone ChatStorage named by mistake.
     """
     try:
-        return Reconciler(target, read_only=read_only)
-    except (OSError, sqlite3.Error) as exc:
+        return Reconciler(target, read_only=read_only, bootstrap=bootstrap)
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise TargetOpenError(f"cannot open target {target}: {exc}") from exc
 
 
@@ -458,17 +463,40 @@ def cmd_repair(args) -> int:
             )
             return _EXIT_ERROR
 
-    reconciler = _open_target(args.target)
+    reconciler = _open_target(args.target, bootstrap=False)
+    senders = sender_error = close_error = None
     try:
         report = reconciler.repair(options)
-        senders = (
-            reconciler.backfill_group_senders(sender_reference)
-            if sender_reference
-            else None
-        )
+        if sender_reference:
+            try:
+                senders = reconciler.backfill_group_senders(sender_reference)
+            except (ValueError, sqlite3.Error) as exc:
+                sender_error = exc  # the repairs above are already committed
     finally:
-        reconciler.close()
+        try:
+            reconciler.close()
+        except sqlite3.Error as exc:
+            close_error = exc  # reported AFTER the repair report, not instead
 
+    _print_repair_report(report, senders)
+    if sender_error is not None:
+        print(
+            f"error: backfilling group senders from {sender_reference} failed: "
+            f"{sender_error}; the repairs listed above WERE applied",
+            file=sys.stderr,
+        )
+    if close_error is not None:
+        print(f"error: {close_error}", file=sys.stderr)
+    return _EXIT_ERROR if sender_error or close_error else _EXIT_OK
+
+
+def _print_repair_report(report, senders) -> None:
+    """Print what ``repair`` changed, case by case.
+
+    Args:
+        report: The :class:`Utility.reconciler.RepairReport`.
+        senders: The group-sender report, or ``None`` when not requested.
+    """
     print(f"applied: {', '.join(report.applied) if report.applied else '(none)'}")
     for item in report.not_applicable:
         print(f"not applicable: {item}")
@@ -499,13 +527,15 @@ def cmd_repair(args) -> int:
         ("tool indexes stripped", len(report.tool_indexes_stripped)),
     ):
         print(f"{name}: {value}")
+    if report.tool_indexes_stripped:
+        print(
+            "tool indexes stripped (names): " + ", ".join(report.tool_indexes_stripped)
+        )
     if report.media_columns_unmappable:
         print(
             "media columns NOT backfilled (no proven value): "
             + ", ".join(report.media_columns_unmappable)
         )
-    for name in report.tool_indexes_stripped:
-        print(f"  {name}")
     if senders is not None:
         print(
             f"group senders backfilled: {senders.filled} of {senders.candidates} "
@@ -516,9 +546,13 @@ def cmd_repair(args) -> int:
             f"  left unattributed: no match {senders.no_match}, reference has "
             f"no sender {senders.reference_without_sender}, ambiguous "
             f"{senders.ambiguous}, sender not in this store "
-            f"{senders.sender_jid_absent}"
+            f"{senders.sender_jid_absent}, would duplicate a message key "
+            f"{senders.key_collision}"
         )
-    return _EXIT_OK
+        print(
+            f"  look like re-keyed duplicates of a message already in this "
+            f"store: {senders.duplicate_suspected}"
+        )
 
 
 def cmd_verify_seal(args) -> int:

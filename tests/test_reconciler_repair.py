@@ -2703,12 +2703,18 @@ def test_preflight_reports_the_tool_indexes_that_will_remain(tmp_path, clean_db)
 
 
 def test_repair_strip_tool_indexes_drops_only_this_tools_indexes(clean_db):
-    """Ours go; an index the owner made stays."""
+    """Ours go; an index the owner made stays -- even one that borrows a name.
+
+    Identity is the full definition, not the name: the owner's
+    ``idx_chat_jid_row_id ON chat (subject)`` is not this tool's index
+    (second adversarial review, 14.11.2026).
+    """
     _add_indexes(
         clean_db,
         "CREATE INDEX idx_jid_raw_string ON jid (raw_string)",
         "CREATE INDEX idx_message_key_id ON message (key_id)",
         "CREATE INDEX owner_index ON message (timestamp)",
+        "CREATE INDEX idx_chat_jid_row_id ON chat (subject)",  # owner's, same name
     )
     rec = Reconciler(clean_db)
     try:
@@ -2720,7 +2726,7 @@ def test_repair_strip_tool_indexes_drops_only_this_tools_indexes(clean_db):
     assert report.applied == ["strip_tool_indexes"]
     assert report.tool_indexes_stripped == ["idx_jid_raw_string", "idx_message_key_id"]
     assert after.counts["tool_indexes_present"] == 0
-    assert index_names(clean_db) == ["owner_index"]
+    assert index_names(clean_db) == ["idx_chat_jid_row_id", "owner_index"]
 
 
 def test_repair_strip_tool_indexes_on_a_bootstrapped_store_drops_all_four(tmp_path):
@@ -3023,6 +3029,55 @@ def test_backfill_group_senders_names_what_the_target_lacks(tmp_path):
         rec.close()
 
 
+def _as_wal(path):
+    """Switch an existing store to WAL mode (a clean close leaves no sidecar)."""
+    con = sqlite3.connect(str(path))
+    try:
+        assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    finally:
+        con.close()
+    return path
+
+
+def test_read_only_opens_create_nothing_next_to_a_wal_mode_store(tmp_path):
+    """Preflight, the reference check and the backfill's ATTACH: no -wal, no -shm.
+
+    Measured 14.11.2026: this module's ``?mode=ro`` open of the iPhone
+    ``ChatStorage.sqlite`` (WAL mode) left ``ChatStorage.sqlite-wal`` and
+    ``-shm`` in an archive folder meant to stay byte-identical (found by the
+    second adversarial review; the two files were moved out again).
+    """
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    reference = build(
+        archive / "ChatStorage.sqlite",
+        IOS_SCHEMA,
+        (
+            ("INSERT INTO ZWACHATSESSION VALUES (?,?)", (1, GROUP)),
+            ("INSERT INTO ZWAGROUPMEMBER VALUES (?,?)", (1, LID_A)),
+            _ios_row(1, 1, 1, "K1", 0.0, None),
+        ),
+    )
+    payload = _as_wal(build(archive / "payload.db", REPAIR_SCHEMA))
+    before = sorted(p.name for p in archive.iterdir())
+    _as_wal(reference)
+
+    assert Reconciler.sender_reference_kind(reference) == "ios"
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    rec = opened(target)
+    try:
+        assert rec.backfill_group_senders(reference).filled == 1
+    finally:
+        rec.close()
+    ro = Reconciler(payload, read_only=True)
+    try:
+        ro.preflight()
+    finally:
+        ro.close()
+
+    assert sorted(p.name for p in archive.iterdir()) == before
+
+
 def test_preflight_reports_incoming_group_messages_with_no_sender(tmp_path):
     """NULL senders on incoming group messages: counted, and the fix is named."""
     target = _sender_target(
@@ -3046,3 +3101,238 @@ def test_preflight_reports_incoming_group_messages_with_no_sender(tmp_path):
     assert finding.severity == SEV_DEFECT
     assert finding.repair == ""  # no boolean fix: the sender must come from a store
     assert "--backfill-group-senders-from" in finding.detail
+
+
+def _text_msg(mid, chat, key, text, ts, sender=None, from_me=0):
+    """An incoming text message with explicit text and timestamp."""
+    return (
+        "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+        "sender_jid_row_id, status, timestamp, received_timestamp, "
+        "receipt_server_timestamp, message_type, text_data, sort_id) "
+        "VALUES (?,?,?,?,?,0,?,?,-1,0,?,?)",
+        (mid, chat, from_me, key, sender, ts, ts, text, mid),
+    )
+
+
+def test_backfill_never_writes_a_sender_that_would_duplicate_a_message_key(
+    tmp_path,
+):
+    """Two rows of one message must not end up identical, key and sender alike.
+
+    A restored duplicate ``(chat_row_id, from_me, key_id, sender_jid_row_id)``
+    would break a UNIQUE message-key index if the importer builds one -- not
+    established from the APK, so this is cheap insurance: such a write is
+    counted, not made (second adversarial review, 14.11.2026). The v5 payload
+    has 0 such twins, so the real run is unaffected.
+    """
+    target = _sender_target(
+        tmp_path,
+        (
+            msg_row(1, 100, "K1", sender_jid=6),  # attributed to LID_A
+            msg_row(2, 100, "K1"),  # its NULL-sender twin
+            msg_row(3, 100, "K3"),  # two NULL twins of each other
+            msg_row(4, 100, "K3"),
+        ),
+    )
+    reference = _android_reference(
+        tmp_path,
+        (msg_row(1, 900, "K1", sender_jid=46), msg_row(3, 900, "K3", sender_jid=47)),
+    )
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+    assert (report.candidates, report.filled, report.key_collision) == (3, 1, 2)
+    assert senders(target) == {1: 6, 2: None, 3: 7, 4: None}
+
+
+def test_a_content_match_never_borrows_another_messages_reference_row(tmp_path):
+    """An incomplete reference must not hand one message's author to another.
+
+    The target holds a re-keyed "ok" (author unknown) and Bob's own "ok" half
+    a second later, still under its original key. The reference lacks the
+    first, so its only content candidate is Bob's row -- which already belongs
+    to Bob's message in the target (second adversarial review, 14.11.2026).
+    """
+    t = 1_700_000_000_000
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "RK-1", "ok", t),
+            _text_msg(2, 100, "KB", "ok", t + 500, sender=7),
+        ),
+    )
+    reference = _android_reference(
+        tmp_path, (_text_msg(2, 900, "KB", "ok", t + 500, sender=47),)
+    )
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+    # Named, not hidden under "no match": on the real v5 payload this case is
+    # 1,709 re-keyed DUPLICATES of messages the merge also holds under their
+    # original iPhone id (measured 14.11.2026).
+    assert (report.candidates, report.filled, report.no_match) == (1, 0, 0)
+    assert report.duplicate_suspected == 1
+    assert senders(target) == {1: None, 2: 7}
+
+
+def test_two_messages_cannot_take_their_author_from_one_reference_row(tmp_path):
+    """A content match is one-to-one: a shared reference row proves neither."""
+    t = 1_700_000_000_000
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "RK-1", "ok", t),
+            _text_msg(2, 100, "RK-2", "ok", t + 300),
+        ),
+    )
+    reference = _android_reference(
+        tmp_path, (_text_msg(5, 900, "ORIG-5", "ok", t + 100, sender=46),)
+    )
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+    assert (report.candidates, report.filled, report.ambiguous) == (2, 0, 2)
+
+
+def test_an_android_reference_row_with_null_from_me_counts_as_incoming(tmp_path):
+    """Same rule as the iPhone side, where ZISFROMME NULL is not 'from me'."""
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    reference = _android_reference(
+        tmp_path, (_text_msg(1, 900, "K1", "t", 1000, sender=46, from_me=None),)
+    )
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+    assert (report.filled_by_key, senders(target)) == (1, {1: 6})
+
+
+# ===========================================================================
+# 11. Failure paths -- found by the second adversarial review (14.11.2026)
+# ===========================================================================
+
+
+def _zero_root_page(path, table):
+    """Overwrite ``table``'s root page with zeros: a damaged page, on purpose."""
+    con = sqlite3.connect(str(path))
+    try:
+        page_size = con.execute("PRAGMA page_size").fetchone()[0]
+        root = con.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = ?", (table,)
+        ).fetchone()[0]
+    finally:
+        con.close()
+    with open(str(path), "r+b") as handle:
+        handle.seek((root - 1) * page_size)
+        handle.write(b"\x00" * page_size)
+
+
+def test_close_closes_and_names_the_fix_when_a_reader_blocks_the_index_drop(
+    clean_db,
+):
+    """A concurrent reader must not leak the connection or hide what is left."""
+    rec = Reconciler(clean_db)
+    reader = sqlite3.connect(clean_db)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM jid").fetchone()  # holds SHARED
+        rec._conn.execute("PRAGMA busy_timeout = 50")
+        with pytest.raises(sqlite3.OperationalError, match="strip-tool-indexes"):
+            rec.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            rec._conn.execute("SELECT 1")  # closed, not leaked
+    finally:
+        reader.rollback()
+        reader.close()
+    assert index_names(clean_db) == TOOL_INDEXES  # left behind -- and said so
+
+
+def test_a_constructor_that_fails_midway_leaves_no_merge_index_behind(tmp_path):
+    """Each CREATE INDEX autocommits; a later failure must take them back."""
+    path = build(
+        tmp_path / "damaged.db",
+        REPAIR_SCHEMA,
+        (jid_row(1, ALICE), chat_row(100, 1, "Alice"), msg_row(1, 100, "K1")),
+    )
+    _zero_root_page(path, "message")  # jid + chat indexes build, message fails
+    with pytest.raises(sqlite3.DatabaseError):
+        Reconciler(path)
+    assert index_names(path) == []
+
+
+def test_an_interrupt_during_the_sender_backfill_rolls_back_and_detaches(
+    tmp_path, monkeypatch
+):
+    """Ctrl-C propagates as itself; nothing written, nothing left attached."""
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    reference = _android_reference(tmp_path, (msg_row(1, 900, "K1", sender_jid=46),))
+
+    def interrupted(self, report):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Reconciler, "_resolve_group_senders", interrupted)
+    rec = opened(target)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            rec.backfill_group_senders(reference)
+        attached = [r[1] for r in rec._conn.execute("PRAGMA database_list")]
+        scratch = rec._conn.execute(
+            "SELECT name FROM temp.sqlite_master WHERE name LIKE '_wv_sender%'"
+        ).fetchall()
+    finally:
+        rec.close()
+    assert "wv_ref" not in attached
+    assert scratch == []
+    assert senders(target) == {1: None}
+
+
+def test_an_interrupt_mid_repair_is_rolled_back_not_committed_at_close(
+    tmp_path, monkeypatch
+):
+    """``except Exception`` let Ctrl-C through un-rolled-back; close() then
+    COMMITTED the half-applied repair."""
+    path = build(
+        tmp_path / "interrupted.db",
+        REPAIR_SCHEMA,
+        (
+            jid_row(1, ALICE),
+            chat_row(100, 1, "Alice"),
+            msg_row(1, 100, "K1", message_type=0),
+            media_row(1, 100),  # impossible: dropped by the first repair
+            msg_row(2, 100, "K2", status=1, from_me=0),
+        ),
+    )
+
+    def interrupted(self, report):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Reconciler, "_repair_normalise_inbound_status", interrupted)
+    rec = opened(path)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            rec.repair(
+                RepairOptions(drop_impossible_media=True, normalise_inbound_status=True)
+            )
+    finally:
+        rec.close()
+    assert query(path, "SELECT COUNT(*) FROM message_media") == [(1,)]
+
+
+def test_a_handle_that_must_not_bootstrap_refuses_a_non_msgstore(tmp_path):
+    """Swapped paths must not turn an iPhone ChatStorage into a msgstore."""
+    other = build(tmp_path / "ChatStorage.sqlite", IOS_SCHEMA)
+    before = sha256_of(other)
+    with pytest.raises(ValueError, match="not a msgstore"):
+        Reconciler(other, bootstrap=False)
+    assert sha256_of(other) == before
+    missing = tmp_path / "absent.db"
+    with pytest.raises(ValueError, match="does not exist"):
+        Reconciler(str(missing), bootstrap=False)
+    assert not missing.exists()

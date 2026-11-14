@@ -76,6 +76,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from Utility.sqlite_uri import read_only_uri
+
 __all__ = [
     "AcquisitionError",
     "AdbNotInstalledError",
@@ -287,8 +289,13 @@ def _mtime_or_zero(path: str) -> float:
 
 
 def _open_sqlite_ro(path: Path) -> sqlite3.Connection:
-    """Open a SQLite file read-only (never triggers WAL recovery writes)."""
-    return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    """Open a SQLite file read-only, creating nothing beside it.
+
+    Plain ``?mode=ro`` still creates ``-wal``/``-shm`` next to a WAL-mode
+    file; :func:`Utility.sqlite_uri.read_only_uri` avoids that whenever it
+    cannot hide data.
+    """
+    return sqlite3.connect(read_only_uri(path), uri=True)
 
 
 def _table_names(conn: sqlite3.Connection) -> List[str]:
@@ -686,7 +693,8 @@ class Acquirer:
         ``fileID`` is normally 40 hex chars (TEXT) but older backups store the
         raw 20-byte SHA-1 as a BLOB; both are normalised to hex text.
         """
-        conn = sqlite3.connect(f"{manifest_db.as_uri()}?mode=ro", uri=True)
+        # The owner's own iTunes backup folder: create nothing inside it.
+        conn = sqlite3.connect(read_only_uri(manifest_db), uri=True)
         try:
             rows = conn.execute(
                 "SELECT fileID, domain, relativePath, flags FROM Files"

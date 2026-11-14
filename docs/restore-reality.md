@@ -581,9 +581,53 @@ that will stay (`tool_indexes_present`), and `--strip-tool-indexes` — part of
 | index fix | the phone's own store | **PASS** — `repair --all` changes no row and no schema object, 310 tables |
 | index fix | the merged v5 payload | **PASS** — 0 genuine rows touched, no schema object added or removed |
 
-The file's *bytes* still change on any writable open — pages are written and
-freed — so `VACUUM` a payload before sealing if you want it compact, and keep
-using `read_only=True` (what `wv.py preflight` does) for inspection.
+The file's *bytes* still change on any writable open: pages are written and
+freed and the schema cookie moves (17027 → 17035 on the phone's store). It does
+not grow, though: WhatsApp's stores run with `auto_vacuum` on and a freelist of
+0, and the repaired copies measured the same (the phone's store kept exactly its
+176,869 pages), so no `VACUUM` is needed. Keep using `read_only=True` (what
+`wv.py preflight` does) for inspection.
+
+### Read-only means read-only, and failures are named (2026-11-14)
+
+A second independent adversarial review, of the index and sender work, found
+no blocker or major issue but eight failure paths, all now fixed and each
+pinned by a test that failed first:
+
+- **A read-only open created files.** `?mode=ro` on a WAL-mode database still
+  creates `-wal`/`-shm` beside it — and it did, next to the iPhone
+  `ChatStorage.sqlite` in an archive folder meant to stay byte-identical (the
+  two files were moved out again; the database itself was unchanged). Every
+  read-only open in this repository — preflight's target, merge sources, the
+  sender reference, the acquisition's `Manifest.db`, the GUI's archive opener —
+  now goes through one helper that adds `immutable=1` whenever that cannot
+  hide data, and falls back to plain `mode=ro` only when a non-empty `-wal` or
+  a hot `-journal` exists (`immutable` would ignore its contents).
+- **A damaged reference got halfway.** The pre-check read only the schema, so a
+  reference with a broken page passed it, `--all` committed, and only the
+  backfill failed — naming neither file. The pre-check now runs SQLite's
+  `quick_check`, and a backfill that still fails after the repairs says so:
+  the repairs listed WERE applied.
+- **Swapped paths wrote into the iPhone store.** `repair` used to bootstrap a
+  msgstore inside whatever it was given. It now refuses a target that does
+  not exist or holds none of the msgstore tables.
+- **Ctrl-C committed half a repair.** `except Exception` let `KeyboardInterrupt`
+  through un-rolled-back, and `close()` then committed it — in `repair()`,
+  the sender backfill, the merge of a source and the jid de-duplication. All
+  four now roll back on any interruption.
+- **Indexes could still be stranded.** A constructor failing midway, or a
+  `close()` blocked by another reader, left the merge indexes behind; the
+  first now drops what it built, the second closes anyway and names the fix
+  (`--strip-tool-indexes`). The tool's indexes are recognised by name *and*
+  definition, so an owner's index that borrows a name is never touched.
+- **A content match could borrow a stranger's author.** With an incomplete
+  reference, the only same-text row within a second might be a *different*
+  message. A content match now has to be one-to-one in both directions and may
+  not use a reference row whose key_id belongs to another message already in
+  the target; and no sender is written that would make two rows of one message
+  identical in `(chat_row_id, from_me, key_id, sender)` — a duplicate message
+  key (whether the importer enforces one is not established; the guard is
+  cheap insurance).
 
 ### The queries, and the native baseline that justifies each one
 
@@ -779,8 +823,9 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
 - **The unexplained ~190 CPU-minutes** (§3b). Not accounted for by any
   hypothesis, including the seal. Until it has an owner, no fix should be
   described as a cure.
-- **Unattributed group messages in the merged payload — now detected and
-  mostly repaired** (measured 2026-11-13/14, read-only except on copies).
+- **Unattributed group messages in the merged payload — detected; the real
+  orphans repaired; 1,709 turn out to be duplicates, still open** (measured
+  2026-11-13/14, read-only except on copies).
   2,779 merged *incoming* group messages — 1,710 text, 1,069 system, across 167
   groups — had `sender_jid_row_id IS NULL`; the phone's own writer attributes
   446,594 of its 446,595 incoming group messages (the last carries `0`, not
@@ -790,7 +835,9 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
   *Where the senders went.* The campaign chronicle records 7,311 messages
   "inserted by converter (Phase B)" from the iPhone's `ChatStorage.sqlite`. That
   converter dropped `ZGROUPMEMBER` and **re-keyed** the texts (their 32-hex ids
-  match no store, and 10 even appear in two different groups). The 1,069 system
+  match no store, and 10 of them even repeat across groups — 9 in two, 1 in
+  three — which the phone's own store tolerates too: it holds one key_id
+  repeated across chats, and none repeated within one). The 1,069 system
   messages still match the iPhone store by `key_id`, and their senders agree
   1,069/1,069 with the earlier merged lineage. The 1,710 texts match the iPhone
   store only by content — same group, same instant within 1 s, identical text —
@@ -799,13 +846,33 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
   *What ships now.* `preflight` reports `message_group_sender_missing`, and
   `wv.py repair <payload> --backfill-group-senders-from <reference>` fills the
   sender from a store that still holds it (an Android msgstore or an iPhone
-  `ChatStorage.sqlite`): key match first, then a unique content match; it never
-  overwrites a sender, never guesses between two candidates, never invents a jid
-  row, and counts every case. On a copy of v5 with the iPhone store as
-  reference: **2,742 of 2,779 filled** (1,066 by key, 1,676 by content); 37 stay
-  NULL — 34 have no sender on the iPhone either, 3 name a sender with no jid row
-  in v5. The real-data gate passed both ways: 0 genuine rows touched on v5, and
-  a no-op (0 candidates) on the phone's own store.
+  `ChatStorage.sqlite`): key match first, then a content match that must be
+  one-to-one; it never overwrites a sender, never guesses between two
+  candidates, never invents a jid row, and counts every case.
+
+  *Correction (2026-11-14): most of the "orphans" are duplicates.* The first
+  version reported **2,742 of 2,779 filled** (1,066 by key, 1,676 by content).
+  The second adversarial review asked for one more guard — never let a content
+  match use a reference row whose own key_id another message in the target
+  already carries — and on the real payload that guard fired **1,709 times**:
+  for 1,709 of the 1,710 re-keyed texts, the iPhone row they match by content
+  has its original id **also in v5, in the same group, at the same instant**
+  (1,709/1,709 within 1 s, 1,603 with identical text, 1,677 already carrying a
+  sender; all 1,709 are merged rows, none phone-written). The merge imported
+  those iPhone messages **twice** — once under the original id, once as the
+  converter's re-keyed copy — and 1,676 of the first version's "fills" had put
+  an author on a duplicate. Neither the zero-loss proof nor the duplicate-pair
+  check could see it: both compare key_ids, and the copies' key_ids differ.
+
+  On a copy of v5 with the iPhone store as reference the final code fills
+  **1,067** (1,066 system messages by key, 1 text by content), leaves 3 NULL
+  (their sender has no jid row in v5) and reports the **1,709 as suspected
+  re-keyed duplicates** instead of attributing them. The real-data gate passed
+  both ways — 0 genuine rows touched, no schema object changed and no file
+  created beside any source on v5, and a no-op (0 candidates) on the phone's
+  own store. Removing the duplicates is deliberately not automatic: it deletes
+  merged message rows (and whatever points at them) and changes the key_id set
+  the zero-loss proof is built on, so it is an owner decision.
 
   A further 3,895 merged rows hold NULL where the native writer stores `0`
   (one-to-one chats and own messages); whether the app treats the two

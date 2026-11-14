@@ -482,7 +482,9 @@ def test_assert_sqlite_bytes_rejects_anything_else():
 def test_read_only_uri_is_a_mode_ro_file_uri(tmp_path):
     uri = asess.read_only_uri(str(tmp_path / "a b.db"))
     assert uri.startswith("file:")
-    assert uri.endswith("?mode=ro")
+    # immutable=1 too: plain ?mode=ro creates -wal/-shm beside a WAL-mode
+    # database (measured 14.11.2026); see tests/test_sqlite_uri.py
+    assert uri.endswith("?mode=ro&immutable=1")
     assert " " not in uri
 
 

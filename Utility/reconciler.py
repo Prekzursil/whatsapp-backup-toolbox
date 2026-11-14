@@ -75,11 +75,15 @@ this program. If not, see <http://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+import contextlib
+import re
 import sqlite3
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
+
+from Utility.sqlite_uri import read_only_uri
 
 __all__ = [
     "Reconciler",
@@ -237,6 +241,19 @@ _INDEX_DDL = (
 #: indexes -- so a writable handle on an existing store drops the ones it
 #: created when it closes (see :meth:`Reconciler.close`).
 _TOOL_INDEX_NAMES: Tuple[str, ...] = tuple(ddl.split()[5] for ddl in _INDEX_DDL)
+
+
+def _normalised_ddl(sql: Optional[str]) -> str:
+    """A CREATE statement with case, whitespace and ``IF NOT EXISTS`` removed."""
+    return re.sub(r"\s+", "", sql or "").lower().replace("ifnotexists", "")
+
+
+#: ``{name: normalised definition}``. An index is this tool's only when its
+#: name AND its definition match -- an owner's index that merely borrows one
+#: of these names is never reported or dropped.
+_TOOL_INDEX_DEFINITIONS: Dict[str, str] = {
+    name: _normalised_ddl(ddl) for name, ddl in zip(_TOOL_INDEX_NAMES, _INDEX_DDL)
+}
 
 # Columns never copied verbatim on insert (they are remapped or freshly
 # assigned by the reconciler).
@@ -692,8 +709,8 @@ _SENDER_CONTENT_COLUMNS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 #: compares. The ``?`` binds ``'g.us'``.
 _SENDER_WANT_SQL = (
     "CREATE TEMP TABLE _wv_sender_want AS SELECT m._id AS mid, "
-    "j.raw_string AS chat, m.key_id AS key_id, m.text_data AS txt, "
-    "m.timestamp AS ts FROM message m "
+    "m.chat_row_id AS chat_id, j.raw_string AS chat, m.key_id AS key_id, "
+    "m.text_data AS txt, m.timestamp AS ts FROM message m "
     "JOIN chat c ON c._id = m.chat_row_id JOIN jid j ON j._id = c.jid_row_id "
     "WHERE m.from_me = 0 AND m.sender_jid_row_id IS NULL AND j.server = ?"
 )
@@ -704,7 +721,8 @@ _SENDER_KEY_SQL: Dict[str, str] = {
     "android": (
         "INSERT INTO _wv_sender_match (mid, sender, how) "
         "SELECT w.mid, rj.raw_string, 'key' FROM _wv_sender_want w "
-        "JOIN wv_ref.message rm ON rm.key_id = w.key_id AND rm.from_me = 0 "
+        "JOIN wv_ref.message rm ON rm.key_id = w.key_id "
+        "AND COALESCE(rm.from_me, 0) = 0 "
         "JOIN wv_ref.chat rc ON rc._id = rm.chat_row_id "
         "JOIN wv_ref.jid rcj ON rcj._id = rc.jid_row_id "
         "AND rcj.raw_string = w.chat "
@@ -722,17 +740,36 @@ _SENDER_KEY_SQL: Dict[str, str] = {
     ),
 }
 
+#: Every key_id the TARGET already holds per group, any direction. A
+#: reference row carrying one of them is that message's own row, so a
+#: content match must never borrow it for a different (re-keyed) message.
+_SENDER_CLAIMED_SQL = (
+    "CREATE TEMP TABLE _wv_sender_claimed AS SELECT j.raw_string AS chat, "
+    "m.key_id AS key_id FROM message m "
+    "JOIN chat c ON c._id = m.chat_row_id JOIN jid j ON j._id = c.jid_row_id "
+    "WHERE j.server = ? AND m.key_id IS NOT NULL"
+)
+
 #: Stage 2, only for candidates stage 1 did not reach -- a converter that
 #: RE-KEYED messages leaves content as the only link: same group, same
-#: instant (within 1 s), identical non-empty text, incoming. iPhone dates are
-#: seconds since 2001-01-01 (unix 978307200); Android timestamps are ms.
+#: instant (within 1 s), identical non-empty text, incoming. ``ref_row`` lets
+#: the resolution insist on one-to-one; ``claimed`` marks a reference row
+#: whose own key_id another message in the target already carries -- then the
+#: candidate is a re-keyed DUPLICATE of that message, not an orphan to
+#: attribute (1,709 such on the campaign's v5 payload, measured 14.11.2026).
+#: iPhone dates are seconds since 2001-01-01 (unix 978307200); Android
+#: timestamps are ms.
 _SENDER_CONTENT_SQL: Dict[str, str] = {
     "android": (
-        "INSERT INTO _wv_sender_match (mid, sender, how) "
-        "SELECT w.mid, rj.raw_string, 'content' FROM _wv_sender_want w "
+        "INSERT INTO _wv_sender_match (mid, sender, how, ref_row, claimed) "
+        "SELECT w.mid, rj.raw_string, 'content', rm._id, "
+        "EXISTS (SELECT 1 FROM _wv_sender_claimed k "
+        "WHERE k.chat = w.chat AND k.key_id = rm.key_id) "
+        "FROM _wv_sender_want w "
         "JOIN wv_ref.jid rcj ON rcj.raw_string = w.chat "
         "JOIN wv_ref.chat rc ON rc.jid_row_id = rcj._id "
-        "JOIN wv_ref.message rm ON rm.chat_row_id = rc._id AND rm.from_me = 0 "
+        "JOIN wv_ref.message rm ON rm.chat_row_id = rc._id "
+        "AND COALESCE(rm.from_me, 0) = 0 "
         "AND rm.timestamp BETWEEN w.ts - 1000 AND w.ts + 1000 "
         "AND rm.text_data = w.txt "
         "LEFT JOIN wv_ref.jid rj ON rj._id = rm.sender_jid_row_id "
@@ -741,8 +778,11 @@ _SENDER_CONTENT_SQL: Dict[str, str] = {
         "AND w.mid NOT IN (SELECT mid FROM _wv_sender_match)"
     ),
     "ios": (
-        "INSERT INTO _wv_sender_match (mid, sender, how) "
-        "SELECT w.mid, gm.ZMEMBERJID, 'content' FROM _wv_sender_want w "
+        "INSERT INTO _wv_sender_match (mid, sender, how, ref_row, claimed) "
+        "SELECT w.mid, gm.ZMEMBERJID, 'content', m.Z_PK, "
+        "EXISTS (SELECT 1 FROM _wv_sender_claimed k "
+        "WHERE k.chat = w.chat AND k.key_id = m.ZSTANZAID) "
+        "FROM _wv_sender_want w "
         "JOIN wv_ref.ZWACHATSESSION cs ON cs.ZCONTACTJID = w.chat "
         "JOIN wv_ref.ZWAMESSAGE m ON m.ZCHATSESSION = cs.Z_PK "
         "AND COALESCE(m.ZISFROMME, 0) = 0 "
@@ -1093,6 +1133,16 @@ class SenderBackfillReport:
             maps to more than one jid row here) -- left NULL, not guessed.
         sender_jid_absent: The reference names a sender this store has no
             jid row for. A jid row is never fabricated.
+        key_collision: Writing the sender would make two rows of one message
+            identical in ``(chat_row_id, from_me, key_id, sender)`` -- an
+            already-attributed twin, or a twin filled earlier in this run.
+            Left NULL: a duplicate message key could break a UNIQUE index on
+            restore (whether WhatsApp builds one is not established).
+        duplicate_suspected: Every content match's reference row carries a
+            key_id that ANOTHER message in this store already has, in the same
+            group: the candidate is a re-keyed duplicate of that message, not
+            an orphan. Left NULL and counted -- removing duplicates is a
+            different decision. Measured on the campaign's v5 payload: 1,709.
     """
 
     reference_kind: str
@@ -1103,6 +1153,8 @@ class SenderBackfillReport:
     reference_without_sender: int = 0
     ambiguous: int = 0
     sender_jid_absent: int = 0
+    key_collision: int = 0
+    duplicate_suspected: int = 0
 
     @property
     def filled(self) -> int:
@@ -1130,7 +1182,9 @@ class Reconciler:
     #: Minimum tables a source/target must have to be meaningful.
     REQUIRED_TABLES = ("jid", "chat", "message", "message_media")
 
-    def __init__(self, target_path: str, read_only: bool = False):
+    def __init__(
+        self, target_path: str, read_only: bool = False, bootstrap: bool = True
+    ):
         """Open (and if needed bootstrap) the canonical target store.
 
         Args:
@@ -1153,6 +1207,13 @@ class Reconciler:
                 and all work in this mode; every writing method refuses with
                 a named error instead of an opaque "attempt to write a
                 readonly database".
+            bootstrap: When ``False`` (what ``wv.py repair`` passes), refuse a
+                path that does not exist, or that holds none of the canonical
+                tables, instead of creating them there. Measured 14.11.2026:
+                swapping ``repair``'s two paths turned an iPhone
+                ChatStorage.sqlite into a msgstore -- four tables and four
+                indexes written into the one store that still held the
+                senders.
 
         Raises:
             sqlite3.Error: If the path exists but is not a usable SQLite DB,
@@ -1178,6 +1239,11 @@ class Reconciler:
                 self._readonly_uri(self._target_file), uri=True
             )
         else:
+            if not bootstrap and not self._target_file.is_file():
+                raise ValueError(
+                    "%s does not exist; refusing to create a new store here"
+                    % self.target_path
+                )
             if not self._target_file.parent.exists():
                 self._target_file.parent.mkdir(parents=True, exist_ok=True)
             # uri=True so ATTACH can later use read-only file: URIs.
@@ -1193,6 +1259,12 @@ class Reconciler:
                     self._table_exists(self._conn, table)
                     for table in self.REQUIRED_TABLES
                 )
+                if self._bootstrapped and not bootstrap:
+                    raise ValueError(
+                        "%s is not a msgstore (it has none of jid, chat, "
+                        "message, message_media); refusing to create those "
+                        "tables in it" % self.target_path
+                    )
                 self._ensure_schema()
             # Validate before the indexes: ``idx_jid_raw_string`` itself needs
             # ``jid.raw_string``, so a foreign target must be rejected with a
@@ -1200,9 +1272,13 @@ class Reconciler:
             self._validate_target_schema()
             if not self._read_only:
                 self._ensure_indexes()
-        except Exception:
+        except BaseException:
             # Never leak the handle: on Windows an open connection keeps a
-            # lock on the file the caller is about to inspect or delete.
+            # lock on the file the caller is about to inspect or delete. And
+            # never strand the indexes already built: each CREATE INDEX
+            # autocommits, so a later failure (a damaged page, Ctrl-C, a full
+            # disk) left them in an existing store (review, 14.11.2026).
+            self._drop_created_indexes_quietly()
             self._conn.close()
             raise
 
@@ -1253,7 +1329,9 @@ class Reconciler:
             try:
                 report = self._ingest_source(src, label, str(source_path))
                 self._conn.commit()
-            except Exception:
+            except BaseException:
+                # BaseException: Ctrl-C included, or close()'s commit would
+                # persist a half-merged source.
                 self._conn.rollback()
                 raise
         finally:
@@ -1453,11 +1531,34 @@ class Reconciler:
         ``tool_indexes_present`` then reports them and ``strip_tool_indexes``
         removes them. Read-only handles create nothing, so drop nothing.
         """
-        if not self._bootstrapped:
-            for name in self._created_indexes:
-                self._conn.execute("DROP INDEX IF EXISTS %s" % self._q(name))
-        self._conn.commit()
-        self._conn.close()
+        try:
+            # Pending work first, in its own commit: the index cleanup below
+            # can be blocked by another reader, and must never put it at risk.
+            self._conn.commit()
+            if not self._bootstrapped and self._created_indexes:
+                try:
+                    for name in self._created_indexes:
+                        self._conn.execute("DROP INDEX IF EXISTS %s" % self._q(name))
+                    self._conn.commit()
+                except sqlite3.OperationalError as exc:
+                    # Measured (review, 14.11.2026): a concurrent reader made
+                    # this raise a bare "database is locked", leak the
+                    # connection and silently leave the indexes in the file.
+                    self._conn.rollback()
+                    raise sqlite3.OperationalError(
+                        "could not drop this tool's merge index(es) %s from %s "
+                        "(%s) -- another process probably holds the database. "
+                        "Nothing else is affected; once it is free, run: "
+                        "wv.py repair %s --strip-tool-indexes"
+                        % (
+                            ", ".join(self._created_indexes),
+                            self.target_path,
+                            exc,
+                            self.target_path,
+                        )
+                    ) from exc
+        finally:
+            self._conn.close()
 
     # -- internals ----------------------------------------------------------
 
@@ -1481,10 +1582,19 @@ class Reconciler:
         """
         before = self._index_names()
         cur = self._conn.cursor()
-        for idx in _INDEX_DDL:
-            cur.execute(idx)
+        for name, ddl in zip(_TOOL_INDEX_NAMES, _INDEX_DDL):
+            cur.execute(ddl)
+            # recorded one by one: if the next CREATE fails, these are known
+            if name not in before:
+                self._created_indexes.append(name)
         self._conn.commit()
-        self._created_indexes = sorted(set(_TOOL_INDEX_NAMES) - before)
+
+    def _drop_created_indexes_quietly(self) -> None:
+        """Best effort, on a failure path only -- the original error matters more."""
+        with contextlib.suppress(sqlite3.Error):
+            for name in self._created_indexes:
+                self._conn.execute("DROP INDEX IF EXISTS %s" % self._q(name))
+            self._conn.commit()
 
     def _index_names(self) -> Set[str]:
         """Every index name in the target (autoindexes included)."""
@@ -1495,13 +1605,25 @@ class Reconciler:
             )
         }
 
+    def _tool_indexes_in_file(self) -> Set[str]:
+        """This tool's merge indexes present -- matched by name AND definition."""
+        return {
+            name
+            for name, sql in self._conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index'"
+            )
+            if _TOOL_INDEX_DEFINITIONS.get(name) == _normalised_ddl(sql)
+        }
+
     def _remaining_tool_indexes(self) -> List[str]:
         """This tool's merge indexes that will still be in the file after close.
 
         A pre-existing one stays; one this handle created goes at close --
         unless the handle bootstrapped the store, which keeps all of them.
+        The prediction assumes no OTHER writable handle is open on the file:
+        one that is will drop its own creations when it closes.
         """
-        present = set(_TOOL_INDEX_NAMES) & self._index_names()
+        present = self._tool_indexes_in_file()
         leaving = set() if self._bootstrapped else set(self._created_indexes)
         return sorted(present - leaving)
 
@@ -1556,17 +1678,22 @@ class Reconciler:
         """Read-only ``file:`` URI for a source database.
 
         The single source of truth for "a source is never opened writable" —
-        used both by :meth:`_open_source` and by the ``ATTACH`` in
-        :meth:`verify_zero_loss`. The archives being merged are records of
-        last resort; nothing here may write to them.
+        used by :meth:`_open_source`, the ``ATTACH`` in
+        :meth:`verify_zero_loss` and :meth:`backfill_group_senders`, the
+        read-only target, and :meth:`sender_reference_kind`. The archives
+        being merged are records of last resort; nothing here may write to
+        them -- nor create a file beside them: ``?mode=ro`` alone left
+        ``-wal``/``-shm`` next to a WAL-mode archive (measured 14.11.2026), so
+        the URI comes from :func:`Utility.sqlite_uri.read_only_uri`, which
+        adds ``immutable=1`` whenever that cannot hide data.
 
         Args:
             resolved: Absolute path to the source DB.
 
         Returns:
-            A ``file:...?mode=ro`` URI for ``sqlite3.connect(uri=True)``.
+            A read-only ``file:`` URI for ``sqlite3.connect(uri=True)``.
         """
-        return "file:" + quote(resolved.as_posix(), safe="/:") + "?mode=ro"
+        return read_only_uri(resolved)
 
     @staticmethod
     def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -2141,9 +2268,10 @@ class Reconciler:
                         "(measured: 0 in the phone's own store and in the v5 "
                         "payload), so they make the payload diverge from the "
                         "app's own shape -- whether the importer minds is not "
-                        "established. Left by an older version of this tool or "
-                        "by a store this tool created; drop them before "
-                        "building a container from it." % ", ".join(remaining)
+                        "established. Left by an older version of this tool, "
+                        "by a run that was interrupted or blocked, or by a "
+                        "store this tool created; drop them before building "
+                        "a container from it." % ", ".join(remaining)
                     ),
                     repair="strip_tool_indexes",
                 )
@@ -2650,7 +2778,7 @@ class Reconciler:
         try:
             self._apply_jid_plan(plan, columns, report)
             self._conn.commit()
-        except Exception:
+        except BaseException:  # Ctrl-C included: never half a de-duplication
             self._conn.rollback()
             raise
         return report
@@ -2787,12 +2915,14 @@ class Reconciler:
                 getattr(self, "_repair_" + name)(report)
                 report.applied.append(name)
             self._conn.commit()
-        except Exception:
+        except BaseException:
             # Without this the exception propagates with the transaction still
             # open, and ``close()``'s commit would then PERSIST a half-applied
-            # repair. ``dedupe_jids`` is the one exception: it commits its own
-            # work (it is atomic and idempotent), so a later failure leaves it
-            # applied and the rest rolled back.
+            # repair. BaseException, not Exception: Ctrl-C did exactly that
+            # (adversarial review, 14.11.2026). ``dedupe_jids`` is the one
+            # exception: it commits its own work (it is atomic and
+            # idempotent), so a later failure leaves it applied and the rest
+            # rolled back.
             self._conn.rollback()
             raise
         return report
@@ -2814,7 +2944,17 @@ class Reconciler:
             cls._readonly_uri(Path(reference_path).resolve()), uri=True
         )
         try:
-            return cls._detect_sender_reference(conn, "main")[0]
+            kind = cls._detect_sender_reference(conn, "main")[0]
+            # The schema alone is not enough: a damaged page passed the old
+            # check, the named repairs then COMMITTED, and only the backfill
+            # failed -- with an error that named neither file (review,
+            # 14.11.2026). Read the whole file once, up front.
+            verdict = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+            if verdict != "ok":
+                raise ValueError(
+                    "the reference fails SQLite's quick_check: %s" % verdict
+                )
+            return kind
         finally:
             conn.close()
 
@@ -2900,65 +3040,75 @@ class Reconciler:
             report = SenderBackfillReport(reference_kind=kind)
             self._conn.execute(_SENDER_WANT_SQL, ("g.us",))
             self._conn.execute(
-                "CREATE TEMP TABLE _wv_sender_match (mid INTEGER, sender TEXT, how TEXT)"
+                "CREATE TEMP TABLE _wv_sender_match "
+                "(mid INTEGER, sender TEXT, how TEXT, ref_row INTEGER, "
+                "claimed INTEGER)"
             )
             self._conn.execute(_SENDER_KEY_SQL[kind])
             if by_content:
+                self._conn.execute(_SENDER_CLAIMED_SQL, ("g.us",))
+                self._conn.execute(
+                    "CREATE INDEX temp._wv_sender_claimed_k "
+                    "ON _wv_sender_claimed (chat, key_id)"
+                )
                 self._conn.execute(_SENDER_CONTENT_SQL[kind])
             self._resolve_group_senders(report)
             self._conn.commit()
-            return report
-        except Exception:
+        except BaseException:
+            # BaseException: Ctrl-C must roll back too -- otherwise the DETACH
+            # below meets an open transaction, raises "wv_ref is locked" in
+            # place of the interrupt and leaves the reference attached
+            # (adversarial review, 14.11.2026). The cleanup is best-effort
+            # here, so it can never mask the original error.
             self._conn.rollback()
+            with contextlib.suppress(sqlite3.Error):
+                self._drop_sender_scratch()
             raise
-        finally:
-            for table in ("_wv_sender_want", "_wv_sender_match", "_wv_sender_name"):
-                self._conn.execute("DROP TABLE IF EXISTS temp.%s" % table)
-            self._conn.execute("DETACH DATABASE wv_ref")
+        self._drop_sender_scratch()
+        return report
+
+    def _drop_sender_scratch(self) -> None:
+        """Drop the backfill's temp tables and detach the reference."""
+        for table in (
+            "_wv_sender_want",
+            "_wv_sender_match",
+            "_wv_sender_name",
+            "_wv_sender_claimed",
+        ):
+            self._conn.execute("DROP TABLE IF EXISTS temp.%s" % table)
+        self._conn.execute("DETACH DATABASE wv_ref")
 
     def _resolve_group_senders(self, report: SenderBackfillReport) -> None:
         """Turn the collected matches into writes, counting every case."""
         report.candidates = self._conn.execute(
             "SELECT COUNT(*) FROM temp._wv_sender_want"
         ).fetchone()[0]
-        found: Dict[int, Tuple[str, List[Optional[str]]]] = {}
-        for mid, sender, how in self._conn.execute(
-            "SELECT mid, sender, how FROM temp._wv_sender_match ORDER BY mid"
-        ):
-            found.setdefault(mid, (how, []))[1].append(sender)
-        report.no_match = report.candidates - len(found)
-
-        # one set-based lookup: name -> jid row ids in THIS store
-        self._conn.execute("CREATE TEMP TABLE _wv_sender_name (name TEXT PRIMARY KEY)")
-        self._conn.executemany(
-            "INSERT INTO temp._wv_sender_name (name) VALUES (?)",
-            [
-                (name,)
-                for name in sorted({s for _how, ss in found.values() for s in ss if s})
-            ],
-        )
-        jid_ids: Dict[str, List[int]] = {}
-        for name, jid_id in self._conn.execute(
-            "SELECT n.name, j._id FROM temp._wv_sender_name n "
-            "JOIN jid j ON j.raw_string = n.name"
-        ):
-            jid_ids.setdefault(name, []).append(jid_id)
+        found, shared, duplicates = self._sender_matches()
+        report.duplicate_suspected = len(duplicates)
+        report.no_match = report.candidates - len(found) - len(duplicates)
+        jid_ids = self._sender_jid_ids(found)
+        keys = {
+            mid: (chat_id, key_id)
+            for mid, chat_id, key_id in self._conn.execute(
+                "SELECT mid, chat_id, key_id FROM temp._wv_sender_want"
+            )
+        }
+        taken = self._taken_message_keys()
 
         writes: List[Tuple[int, int]] = []
-        for mid, (how, named_rows) in found.items():
-            named = {s for s in named_rows if s}
-            if (how == "content" and len(named_rows) > 1) or len(named) > 1:
-                report.ambiguous += 1
+        for mid, (how, named_rows, ref_rows) in found.items():
+            sender = self._unambiguous_sender(report, how, named_rows, ref_rows, shared)
+            if sender is None:
                 continue
-            if not named:
-                report.reference_without_sender += 1
-                continue
-            ids = jid_ids.get(named.pop(), [])
+            ids = jid_ids.get(sender, [])
             if not ids:
                 report.sender_jid_absent += 1
             elif len(ids) > 1:
                 report.ambiguous += 1
+            elif keys[mid] + (ids[0],) in taken:
+                report.key_collision += 1
             else:
+                taken.add(keys[mid] + (ids[0],))
                 writes.append((ids[0], mid))
                 if how == "key":
                     report.filled_by_key += 1
@@ -2969,6 +3119,103 @@ class Reconciler:
             "WHERE _id = ? AND sender_jid_row_id IS NULL",
             writes,
         )
+
+    def _sender_matches(
+        self,
+    ) -> Tuple[
+        Dict[int, Tuple[str, List[Optional[str]], List[Optional[int]]]],
+        Set[int],
+        Set[int],
+    ]:
+        """``(found, shared reference rows, duplicate-only candidates)``.
+
+        ``found`` is ``{mid: (how, senders, ref_rows)}``. A content row whose
+        reference key_id another target message already carries is set aside:
+        if it was all a candidate matched, that candidate is a re-keyed
+        duplicate, reported as such and never attributed.
+        """
+        found: Dict[int, Tuple[str, List[Optional[str]], List[Optional[int]]]] = {}
+        uses: Dict[int, int] = {}
+        claimed_by_another: Set[int] = set()
+        for mid, sender, how, ref_row, claimed in self._conn.execute(
+            "SELECT mid, sender, how, ref_row, claimed "
+            "FROM temp._wv_sender_match ORDER BY mid"
+        ):
+            if claimed:
+                claimed_by_another.add(mid)
+                continue
+            entry = found.setdefault(mid, (how, [], []))
+            entry[1].append(sender)
+            entry[2].append(ref_row)
+            if how == "content":
+                uses[ref_row] = uses.get(ref_row, 0) + 1
+        shared = {row for row, count in uses.items() if count > 1}
+        return found, shared, claimed_by_another - set(found)
+
+    @staticmethod
+    def _unambiguous_sender(
+        report: SenderBackfillReport,
+        how: str,
+        named_rows: List[Optional[str]],
+        ref_rows: List[Optional[int]],
+        shared: Set[int],
+    ) -> Optional[str]:
+        """The one sender a candidate's matches name -- or ``None``, counted.
+
+        A content match must be one-to-one both ways: exactly one reference
+        row for the candidate, and no other candidate content-matching that
+        same row (second adversarial review, 14.11.2026).
+        """
+        named = {s for s in named_rows if s}
+        content_doubt = how == "content" and (
+            len(named_rows) > 1 or ref_rows[0] in shared
+        )
+        if content_doubt or len(named) > 1:
+            report.ambiguous += 1
+            return None
+        if not named:
+            report.reference_without_sender += 1
+            return None
+        return named.pop()
+
+    def _sender_jid_ids(
+        self,
+        found: Dict[int, Tuple[str, List[Optional[str]], List[Optional[int]]]],
+    ) -> Dict[str, List[int]]:
+        """``{sender raw_string: jid row ids in THIS store}`` in one lookup."""
+        self._conn.execute("CREATE TEMP TABLE _wv_sender_name (name TEXT PRIMARY KEY)")
+        self._conn.executemany(
+            "INSERT INTO temp._wv_sender_name (name) VALUES (?)",
+            [
+                (name,)
+                for name in sorted(
+                    {s for _how, ss, _rows in found.values() for s in ss if s}
+                )
+            ],
+        )
+        jid_ids: Dict[str, List[int]] = {}
+        for name, jid_id in self._conn.execute(
+            "SELECT n.name, j._id FROM temp._wv_sender_name n "
+            "JOIN jid j ON j.raw_string = n.name"
+        ):
+            jid_ids.setdefault(name, []).append(jid_id)
+        return jid_ids
+
+    def _taken_message_keys(self) -> Set[Tuple[int, str, int]]:
+        """``(chat_row_id, key_id, sender)`` already held by attributed rows.
+
+        Only rows sharing a candidate's ``(chat_row_id, key_id)`` matter: a
+        write that recreates one of these keys would duplicate a message key.
+        """
+        return {
+            (chat_id, key_id, sender)
+            for chat_id, key_id, sender in self._conn.execute(
+                "SELECT m.chat_row_id, m.key_id, m.sender_jid_row_id FROM message m "
+                "JOIN (SELECT DISTINCT chat_id, key_id FROM temp._wv_sender_want) w "
+                "ON w.chat_id = m.chat_row_id AND w.key_id = m.key_id "
+                "WHERE m.from_me = 0 AND m.sender_jid_row_id IS NOT NULL"
+            )
+        }
 
     def _repair_dedupe_jids(self, report: RepairReport) -> None:
         """Run :meth:`deduplicate_jids` and attach its report."""
@@ -3180,7 +3427,7 @@ class Reconciler:
         touched.
         """
         report.tool_indexes_stripped = self._remaining_tool_indexes()
-        for name in _TOOL_INDEX_NAMES:
+        for name in sorted(self._tool_indexes_in_file()):
             self._conn.execute("DROP INDEX IF EXISTS %s" % self._q(name))
 
     def _repair_renumber_zero_sort_ids(self, report: RepairReport) -> None:

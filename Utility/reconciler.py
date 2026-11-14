@@ -76,6 +76,8 @@ this program. If not, see <http://www.gnu.org/licenses/>.
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import re
 import sqlite3
 from dataclasses import dataclass, field, fields
@@ -83,6 +85,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote
 
+from Utility.removal_manifest import Removal, retire_manifest, write_manifest
 from Utility.sqlite_uri import read_only_uri
 
 __all__ = [
@@ -93,8 +96,10 @@ __all__ = [
     "JidDedupReport",
     "PreflightFinding",
     "PreflightReport",
+    "RekeyedDuplicateReport",
     "RepairOptions",
     "RepairReport",
+    "ZeroLossResult",
     "SEV_BLOCKER",
     "SEV_DEFECT",
     "SEV_NOT_CHECKED",
@@ -795,6 +800,133 @@ _SENDER_CONTENT_SQL: Dict[str, str] = {
     ),
 }
 
+#: Why a reference without text cannot drive a duplicate removal.
+_NO_TEXT_REFERENCE = (
+    "the reference holds no message text to compare (%s needs %s), so a "
+    "re-keyed copy cannot be tied to its original"
+)
+
+#: Per CLAIMED content row of a candidate: the target messages carrying that
+#: reference row's key in the candidate's chat -- incoming, never the
+#: candidate itself -- and whether text and instant agree EXACTLY (0/1, never
+#: NULL). A converter writes a copy and its original from one source row:
+#: measured on v5, all 1,603 identical-text pairs share the instant to the
+#: millisecond. Exactness is what keeps a distinct message that merely says
+#: the same thing a moment later from being taken for a copy.
+_DUP_PAIR_SQL: Dict[str, str] = {
+    "android": (
+        "SELECT x.mid, x.ref_row, o._id, o.key_id, "
+        "(o.text_data = w.txt AND o.timestamp = w.ts) IS 1 "
+        "FROM temp._wv_sender_match x "
+        "JOIN temp._wv_sender_want w ON w.mid = x.mid "
+        "JOIN wv_ref.message r ON r._id = x.ref_row "
+        "LEFT JOIN message o ON o.chat_row_id = w.chat_id "
+        "AND o.key_id = r.key_id AND o.from_me = 0 AND o._id <> x.mid "
+        "WHERE x.claimed = 1"
+    ),
+    "ios": (
+        "SELECT x.mid, x.ref_row, o._id, o.key_id, "
+        "(o.text_data = w.txt AND o.timestamp = w.ts) IS 1 "
+        "FROM temp._wv_sender_match x "
+        "JOIN temp._wv_sender_want w ON w.mid = x.mid "
+        "JOIN wv_ref.ZWAMESSAGE r ON r.Z_PK = x.ref_row "
+        "LEFT JOIN message o ON o.chat_row_id = w.chat_id "
+        "AND o.key_id = r.ZSTANZAID AND o.from_me = 0 AND o._id <> x.mid "
+        "WHERE x.claimed = 1"
+    ),
+}
+
+#: Candidates whose OWN key_id the reference holds anywhere (another chat,
+#: the other direction): the reference knows them as messages of their own,
+#: so they are never taken for a copy of something else (0 on v5).
+_DUP_OWN_KEY_SQL: Dict[str, str] = {
+    "android": (
+        "SELECT DISTINCT w.mid FROM temp._wv_sender_want w "
+        "JOIN wv_ref.message r ON r.key_id = w.key_id"
+    ),
+    "ios": (
+        "SELECT DISTINCT w.mid FROM temp._wv_sender_want w "
+        "JOIN wv_ref.ZWAMESSAGE r ON r.ZSTANZAID = w.key_id"
+    ),
+}
+
+#: The zero-loss EXCEPT, kept as a temp table so a removal manifest can be
+#: checked against the very pairs it has to account for. ``%(src)s`` is the
+#: ``srcv<n>`` alias, built from an int loop index -- never caller input.
+_MISSING_PAIRS_SQL = (
+    "CREATE TEMP TABLE _wv_miss AS "
+    "SELECT j.raw_string AS chat, m.key_id AS key_id FROM %(src)s.message m "
+    "JOIN %(src)s.chat c ON c._id = m.chat_row_id "
+    "JOIN %(src)s.jid j ON j._id = c.jid_row_id "
+    "WHERE j.raw_string IS NOT NULL AND j.raw_string <> '' "
+    "EXCEPT "
+    "SELECT j.raw_string, t.key_id FROM main.message t "
+    "JOIN main.chat c ON c._id = t.chat_row_id "
+    "JOIN main.jid j ON j._id = c.jid_row_id"
+)
+
+#: The manifest entries that name each removed key and each kept key once per
+#: chat: the repair never ties two copies to one original, so a manifest that
+#: does is not one it wrote.
+_ENTRY_OK_SQL = (
+    "CREATE TEMP TABLE _wv_entry_ok AS SELECT a.chat AS chat, "
+    "a.removed AS removed, a.kept AS kept FROM temp._wv_accept a "
+    "WHERE (SELECT COUNT(*) FROM temp._wv_accept b "
+    "WHERE b.chat = a.chat AND b.kept = a.kept) = 1 "
+    "AND (SELECT COUNT(*) FROM temp._wv_accept b "
+    "WHERE b.chat = a.chat AND b.removed = a.removed) = 1"
+)
+
+#: How many incoming target rows carry each named original's key in its chat;
+#: the repair only removes a copy whose original is the ONE such row.
+_KEPT_CARRIERS_SQL = (
+    "CREATE TEMP TABLE _wv_kept AS SELECT k.chat AS chat, k.kept AS kept, "
+    "COUNT(t._id) AS n FROM (SELECT DISTINCT chat, kept FROM temp._wv_accept) k "
+    "JOIN main.jid j ON j.raw_string = k.chat "
+    "JOIN main.chat c ON c.jid_row_id = j._id "
+    "JOIN main.message t ON t.chat_row_id = c._id AND t.key_id = k.kept "
+    "AND t.from_me = 0 GROUP BY k.chat, k.kept"
+)
+
+#: The missing pairs a manifest entry accounts for, re-checking the repair's
+#: own rule against the files: the absent source row is an incoming group
+#: message with no sender and non-empty text; the named original is incoming,
+#: the only incoming row with its key in that chat, named by no other entry,
+#: and has the identical text at the identical instant. What this cannot
+#: check is that the original is the copy's own -- the repair took that from
+#: its reference. ``%(src)s`` as in :data:`_MISSING_PAIRS_SQL`.
+_ACCEPTED_PAIRS_SQL = (
+    "SELECT DISTINCT x.chat, x.key_id FROM temp._wv_miss x "
+    "JOIN temp._wv_entry_ok a ON a.chat = x.chat AND a.removed = x.key_id "
+    "JOIN temp._wv_kept k ON k.chat = a.chat AND k.kept = a.kept AND k.n = 1 "
+    "JOIN %(src)s.jid sj ON sj.raw_string = a.chat "
+    "JOIN %(src)s.chat sc ON sc.jid_row_id = sj._id "
+    "JOIN %(src)s.message sm ON sm.chat_row_id = sc._id "
+    "AND sm.key_id = a.removed "
+    "JOIN main.jid tj ON tj.raw_string = a.chat "
+    "JOIN main.chat tc ON tc.jid_row_id = tj._id "
+    "JOIN main.message tm ON tm.chat_row_id = tc._id AND tm.key_id = a.kept "
+    "AND tm.from_me = 0 "
+    "WHERE a.chat LIKE '%%@g.us' "
+    "AND sm.from_me = 0 AND sm.sender_jid_row_id IS NULL "
+    "AND sm.text_data IS NOT NULL AND sm.text_data <> '' "
+    "AND tm.text_data = sm.text_data AND tm.timestamp = sm.timestamp"
+)
+
+#: Source columns the manifest check reads; a source without them cannot be
+#: checked, so a manifest accounts for none of its absent keys.
+_PROOF_SOURCE_COLUMNS = (
+    "chat_row_id",
+    "key_id",
+    "from_me",
+    "sender_jid_row_id",
+    "text_data",
+    "timestamp",
+)
+
+#: The proof's scratch tables, dropped before and after every proof.
+_PROOF_SCRATCH = ("_wv_accept", "_wv_entry_ok", "_wv_kept", "_wv_miss")
+
 #: ``message_media`` column-level NULL check, run separately because its
 #: column list is discovered from the target rather than declared.
 _MEDIA_NULL_CODE = "message_media_null_in_populated_column"
@@ -1162,6 +1294,64 @@ class SenderBackfillReport:
         return self.filled_by_key + self.filled_by_content
 
 
+@dataclass
+class RekeyedDuplicateReport:
+    """What :meth:`Reconciler.drop_rekeyed_duplicates` did, copy by copy.
+
+    Every suspected copy lands in exactly one of :attr:`removed`,
+    :attr:`kept_differs`, :attr:`kept_ambiguous` and :attr:`kept_referenced`,
+    so they always sum to :attr:`suspected`: nothing is skipped silently.
+
+    Attributes:
+        reference_kind: ``"android"`` or ``"ios"``.
+        suspected: Incoming group messages with a NULL sender whose every
+            content match is a reference row that ANOTHER message in this
+            store already carries -- the set the sender backfill reports as
+            ``duplicate_suspected`` (1,709 on the campaign's v5 payload).
+        removed: Copies deleted.
+        kept_differs: Exactly one original, but its text or its instant (to
+            the millisecond) is not identical -- e.g. an iPhone group event
+            whose original is a bare system stub with no text (106 on v5).
+        kept_ambiguous: The copy has no key, the reference holds the copy's
+            own key, it matches more than one reference row or a row another
+            copy also matches, or not exactly one incoming original carries
+            the key.
+        kept_referenced: Something in this store points at the copy (a
+            ``*message_row_id`` column, or ``message_quoted.key_id``), so
+            deleting it would leave a dangling pointer.
+        removals: ``(chat, removed key_id, kept key_id)`` per removed copy,
+            sorted -- exactly what the manifest records.
+    """
+
+    reference_kind: str
+    suspected: int = 0
+    removed: int = 0
+    kept_differs: int = 0
+    kept_ambiguous: int = 0
+    kept_referenced: int = 0
+    removals: List[Removal] = field(default_factory=list)
+
+
+@dataclass
+class ZeroLossResult:
+    """What :meth:`Reconciler.verify_zero_loss_detail` proved.
+
+    Counts are distinct ``(jid, key_id)`` pairs over all sources.
+
+    Attributes:
+        ok: ``True`` only when every non-orphan source ``(jid, key_id)`` is in
+            the target or accounted for by a removal-manifest entry, and every
+            source's messages could be read.
+        missing: Source pairs absent from the target and NOT accounted for.
+        accepted: Absent source pairs a manifest entry accounts for under the
+            repair's own rule (see :meth:`Reconciler.verify_zero_loss_detail`).
+    """
+
+    ok: bool
+    missing: int = 0
+    accepted: int = 0
+
+
 # ---------------------------------------------------------------------------
 # Reconciler
 # ---------------------------------------------------------------------------
@@ -1392,57 +1582,138 @@ class Reconciler:
             ``True`` when every ``(jid, key_id)`` from every source's
             non-orphan messages exists in the target; ``False`` otherwise.
         """
-        for idx, path in enumerate(source_paths):
-            src = self._open_source(path)
-            alias = "srcv%d" % idx
-            try:
-                if not self._table_exists(src, "message"):
-                    if self._unreadable_message_count(src):
-                        # The source holds messages in a schema the merge
-                        # cannot read, so they cannot have landed. A proof
-                        # that cannot see a source must not vouch for it.
-                        return False
-                    continue  # genuinely nothing to prove from an empty schema
-                if not (self._table_exists(src, "chat") and self._jid_is_keyable(src)):
-                    # No chat table, no jid table, or a jid table with no
-                    # ``raw_string``: every message is an orphan, which
-                    # ``ingest`` reports as ``orphans_excluded``, so nothing
-                    # was lost and there is nothing to prove. (Contrast a
-                    # source whose messages live in a FOREIGN table, handled
-                    # above -- those ARE lost, so the proof must fail.)
-                    continue
-                self._conn.execute(
-                    "ATTACH DATABASE ? AS %s" % alias,
-                    (self._readonly_uri(Path(path).resolve()),),
+        return self.verify_zero_loss_detail(source_paths, stop_at_first_loss=True).ok
+
+    def verify_zero_loss_detail(
+        self,
+        source_paths: List[str],
+        accepted_removals: Iterable[Removal] = (),
+        stop_at_first_loss: bool = False,
+    ) -> ZeroLossResult:
+        """:meth:`verify_zero_loss`, with counts and removal manifests.
+
+        A re-keyed copy removed by :meth:`drop_rekeyed_duplicates` is absent
+        from the target by key, exactly like a loss. ``accepted_removals``
+        (read from the manifest that removal wrote) accounts for such a pair
+        only under the repair's own rule, re-checked against the files: the
+        absent source row is an incoming group message with no sender and
+        non-empty text, and the named original is still in that chat --
+        incoming, the only incoming row carrying its key, named by no other
+        entry -- with the identical text at the identical instant. Any other
+        absent pair still fails the proof. What no check can establish is that
+        the named original is the copy's OWN original: the repair took that
+        from its reference store, which must be the store the copies were
+        converted from.
+
+        Counts are distinct ``(jid, key_id)`` pairs over all sources, so a
+        removal two sources both carried counts once.
+
+        Args:
+            source_paths: The source DB paths that were merged.
+            accepted_removals: ``(chat, removed key_id, kept key_id)`` entries.
+            stop_at_first_loss: Return at the first source with an absent pair
+                nothing accounts for, without opening the rest -- what
+                :meth:`verify_zero_loss` has always done.
+
+        Returns:
+            :class:`ZeroLossResult`.
+        """
+        entries = [list(entry) for entry in accepted_removals]
+        unaccounted: Set[Tuple[str, Optional[str]]] = set()
+        accepted: Set[Tuple[str, Optional[str]]] = set()
+        self._drop_proof_scratch()  # what an interrupted proof may have left
+        try:
+            # DDL, not INSERT: Python's sqlite3 opens an implicit transaction
+            # before DML, and DETACHing a source inside one fails with
+            # "database srcv0 is locked". A proof leaves no transaction behind.
+            self._conn.execute(
+                "CREATE TEMP TABLE _wv_accept AS SELECT "
+                "json_extract(value, '$[0]') AS chat, "
+                "json_extract(value, '$[1]') AS removed, "
+                "json_extract(value, '$[2]') AS kept FROM json_each(?)",
+                (json.dumps(entries),),
+            )
+            if entries:
+                self._conn.execute(_ENTRY_OK_SQL)
+                self._conn.execute(_KEPT_CARRIERS_SQL)
+            for idx, path in enumerate(source_paths):
+                if not self._prove_source(
+                    path, idx, bool(entries), unaccounted, accepted
+                ):
+                    # The source holds messages in a schema the merge cannot
+                    # read, so they cannot have landed. A proof that cannot
+                    # see a source must not vouch for it.
+                    return ZeroLossResult(ok=False, missing=len(unaccounted))
+                if stop_at_first_loss and unaccounted:
+                    break
+        finally:
+            self._drop_proof_scratch()
+        return ZeroLossResult(
+            ok=not unaccounted,
+            missing=len(unaccounted),
+            accepted=len(accepted - unaccounted),
+        )
+
+    def _drop_proof_scratch(self) -> None:
+        """Drop the proof's temp tables, whichever exist."""
+        for table in _PROOF_SCRATCH:
+            self._conn.execute("DROP TABLE IF EXISTS temp.%s" % table)
+
+    def _prove_source(
+        self,
+        path: str,
+        idx: int,
+        use_manifest: bool,
+        unaccounted: Set[Tuple[str, Optional[str]]],
+        accepted: Set[Tuple[str, Optional[str]]],
+    ) -> bool:
+        """Add one source's absent pairs to ``unaccounted`` / ``accepted``.
+
+        Returns:
+            ``False`` only when the source holds messages in a table the
+            merge cannot read; ``True`` otherwise.
+        """
+        src = self._open_source(path)
+        try:
+            if not self._table_exists(src, "message"):
+                # Messages in a FOREIGN table are lost; an empty schema has
+                # genuinely nothing to prove.
+                return not self._unreadable_message_count(src)
+            if not (self._table_exists(src, "chat") and self._jid_is_keyable(src)):
+                # No chat table, no jid table, or a jid table with no
+                # ``raw_string``: every message is an orphan, which ``ingest``
+                # reports as ``orphans_excluded``, so nothing was lost and
+                # there is nothing to prove.
+                return True
+            # A source lacking a column the manifest check reads cannot be
+            # checked, so a manifest accounts for none of its absent keys.
+            checkable = use_manifest and set(_PROOF_SOURCE_COLUMNS) <= set(
+                self._columns(src, "message")
+            )
+        finally:
+            src.close()
+        alias = {"src": "srcv%d" % idx}
+        self._conn.execute(
+            "ATTACH DATABASE ? AS %(src)s" % alias,
+            (self._readonly_uri(Path(path).resolve()),),
+        )
+        try:
+            self._conn.execute(
+                _MISSING_PAIRS_SQL % alias  # nosec B608 - alias from an int index
+            )
+            missing = set(self._conn.execute("SELECT chat, key_id FROM temp._wv_miss"))
+            ok: Set[Tuple[str, Optional[str]]] = set()
+            if missing and checkable:
+                ok = set(
+                    self._conn.execute(
+                        _ACCEPTED_PAIRS_SQL % alias  # nosec B608 - alias from an int
+                    )
                 )
-                try:
-                    missing = self._conn.execute(
-                        """
-                        SELECT COUNT(*) FROM (
-                            SELECT j.raw_string AS raw_string, m.key_id AS key_id
-                            FROM %s.message m
-                            JOIN %s.chat c ON c._id = m.chat_row_id
-                            JOIN %s.jid j ON j._id = c.jid_row_id
-                            WHERE j.raw_string IS NOT NULL AND j.raw_string <> ''
-                            EXCEPT
-                            SELECT j.raw_string, t.key_id
-                            FROM main.message t
-                            JOIN main.chat c ON c._id = t.chat_row_id
-                            JOIN main.jid j ON j._id = c.jid_row_id
-                        )
-                        """
-                        % (
-                            alias,
-                            alias,
-                            alias,
-                        )  # nosec B608 - alias is 'srcv%d' built from an int loop index
-                    ).fetchone()[0]
-                finally:
-                    self._conn.execute("DETACH DATABASE %s" % alias)
-                if missing:
-                    return False
-            finally:
-                src.close()
+            unaccounted.update(missing - ok)
+            accepted.update(ok)
+        finally:
+            self._conn.execute("DROP TABLE IF EXISTS temp._wv_miss")
+            self._conn.execute("DETACH DATABASE %(src)s" % alias)
         return True
 
     def gap_report(self, phone_path: str) -> List[ChatGap]:
@@ -2940,11 +3211,37 @@ class Reconciler:
             ValueError: If the file is neither shape.
             sqlite3.Error: If it cannot be opened or is not a database.
         """
+        return cls._inspect_reference(reference_path)[0]
+
+    @classmethod
+    def duplicate_reference_kind(cls, reference_path: str) -> str:
+        """``"android"`` or ``"ios"`` for a usable duplicate-removal reference.
+
+        Stricter than :meth:`sender_reference_kind`: a duplicate is proven by
+        content, so the reference must hold message text and instants.
+
+        Raises:
+            ValueError: If the file is neither shape, holds no text, or fails
+                SQLite's quick_check.
+            sqlite3.Error: If it cannot be opened or is not a database.
+        """
+        kind, by_content = cls._inspect_reference(reference_path)
+        if not by_content:
+            table, columns = _SENDER_CONTENT_COLUMNS[kind]
+            raise ValueError(_NO_TEXT_REFERENCE % (table, "/".join(columns)))
+        return kind
+
+    @classmethod
+    def _inspect_reference(cls, reference_path: str) -> Tuple[str, bool]:
+        """``(kind, can_match_by_content)``, after a whole-file quick_check.
+
+        Opens the file read-only and closes it again.
+        """
         conn = sqlite3.connect(
             cls._readonly_uri(Path(reference_path).resolve()), uri=True
         )
         try:
-            kind = cls._detect_sender_reference(conn, "main")[0]
+            shape = cls._detect_sender_reference(conn, "main")
             # The schema alone is not enough: a damaged page passed the old
             # check, the named repairs then COMMITTED, and only the backfill
             # failed -- with an error that named neither file (review,
@@ -2954,7 +3251,7 @@ class Reconciler:
                 raise ValueError(
                     "the reference fails SQLite's quick_check: %s" % verdict
                 )
-            return kind
+            return shape
         finally:
             conn.close()
 
@@ -3026,32 +3323,10 @@ class Reconciler:
                 this needs, or an unrecognised reference.
         """
         self._require_writable("backfill_group_senders")
-        missing = self._missing_requirements(_SENDER_TARGET_NEEDS)
-        if missing:
-            raise ValueError(
-                "cannot backfill group senders: target lacks %s" % ", ".join(missing)
-            )
-        self._conn.execute(
-            "ATTACH DATABASE ? AS wv_ref",
-            (self._readonly_uri(Path(reference_path).resolve()),),
-        )
+        self._attach_reference("backfill group senders", reference_path)
         try:
-            kind, by_content = self._detect_sender_reference(self._conn, "wv_ref")
+            kind = self._stage_reference_matches(require_content=False)
             report = SenderBackfillReport(reference_kind=kind)
-            self._conn.execute(_SENDER_WANT_SQL, ("g.us",))
-            self._conn.execute(
-                "CREATE TEMP TABLE _wv_sender_match "
-                "(mid INTEGER, sender TEXT, how TEXT, ref_row INTEGER, "
-                "claimed INTEGER)"
-            )
-            self._conn.execute(_SENDER_KEY_SQL[kind])
-            if by_content:
-                self._conn.execute(_SENDER_CLAIMED_SQL, ("g.us",))
-                self._conn.execute(
-                    "CREATE INDEX temp._wv_sender_claimed_k "
-                    "ON _wv_sender_claimed (chat, key_id)"
-                )
-                self._conn.execute(_SENDER_CONTENT_SQL[kind])
             self._resolve_group_senders(report)
             self._conn.commit()
         except BaseException:
@@ -3064,16 +3339,296 @@ class Reconciler:
             with contextlib.suppress(sqlite3.Error):
                 self._drop_sender_scratch()
             raise
-        self._drop_sender_scratch()
+        self._finish_committed_reference_work()
         return report
 
+    def drop_rekeyed_duplicates(
+        self, reference_path: str, manifest_path: Optional[str] = None
+    ) -> RekeyedDuplicateReport:
+        """Delete re-keyed copies of messages this store also holds as originals.
+
+        Measured 14.11.2026 on the campaign's v5 payload: a converter brought
+        1,709 iPhone group messages in TWICE -- once under the original id,
+        once re-keyed with the sender dropped. The sender backfill reports
+        them as ``duplicate_suspected``; this removes the ones the reference
+        ties to a single original (1,603 there). A copy is deleted only when
+        ALL of these hold:
+
+        1. it is an incoming group message with a NULL sender and a key,
+           whose every content match (same group, within 1 s, identical text)
+           is a reference row another message here already carries, and the
+           reference does not hold the copy's own key anywhere;
+        2. it matches exactly ONE such reference row, and no other copy
+           matches that row;
+        3. exactly one incoming message in the same chat carries that row's
+           key -- the original -- with the identical text at the identical
+           instant, to the millisecond (all 1,603 v5 pairs);
+        4. nothing in the store points at the copy: no column named
+           ``message_row_id`` or ``*_message_row_id`` (225 in a 2.26.42
+           msgstore, schema-discovered) and no ``message_quoted.key_id``.
+           The two ``message_id`` columns the suffix rule does not match held
+           0 references to the 1,603 copies (measured on v5, 14.11.2026).
+
+        The store has no triggers and no foreign keys (measured on v5 and on
+        the phone's own store), so a delete cascades nothing and condition 4
+        is what keeps it lossless. Every other copy is kept and counted.
+
+        Content cannot prove identity. A message the reference LACKS, whose
+        identical twin sits in the same group at the identical millisecond,
+        would be taken for a copy of that twin -- and the zero-loss proof,
+        which re-checks the same evidence, would accept the removal. The
+        reference must therefore be the store the copies were converted from,
+        holding the source row of every sender-less group message in the
+        affected chats. Measured on v5: copies carry no user state (starred
+        and the like) their originals lack.
+
+        Args:
+            reference_path: The store the copies were converted from (an
+                iPhone ChatStorage.sqlite or an Android msgstore), holding
+                message text. Attached read-only and detached again.
+            manifest_path: When given, the removals are written there and
+                fsync'ed after the DELETE and BEFORE the commit -- so a commit
+                never outruns its record -- with exclusive create: an existing
+                file stops the removal. If the removal then fails, the file
+                this call wrote is renamed to ``*.rolled-back.json`` and the
+                error says so. Nothing is written when nothing is removed.
+
+        Returns:
+            :class:`RekeyedDuplicateReport`.
+
+        Raises:
+            ValueError: On a read-only handle, a target lacking a column this
+                needs, or a reference that is unrecognised or holds no text.
+            FileExistsError: If ``manifest_path`` already exists.
+        """
+        self._require_writable("drop_rekeyed_duplicates")
+        self._attach_reference("drop re-keyed duplicates", reference_path)
+        written: Optional[str] = None
+        try:
+            kind = self._stage_reference_matches(require_content=True)
+            report = RekeyedDuplicateReport(reference_kind=kind)
+            removable = self._rekeyed_copies(report, kind)
+            for sid in self._referenced_copies(removable):
+                del removable[sid]
+                report.kept_referenced += 1
+            report.removals = sorted(removable.values())
+            if removable:
+                # The DELETE first: it takes the write lock, so a store another
+                # program holds fails here, before any manifest exists.
+                report.removed = self._delete_rekeyed_copies(removable)
+                if manifest_path is not None:
+                    # Marked BEFORE the write: a file the write leaves behind
+                    # half-done (disk full, Ctrl-C) is this run's too.
+                    written = manifest_path
+                    write_manifest(manifest_path, reference_path, report.removals)
+            self._conn.commit()
+        except BaseException as exc:
+            # Same contract as the backfill: roll back, clean up best-effort,
+            # re-raise the original error (Ctrl-C included) -- and never leave
+            # behind a manifest of removals that were just undone. The
+            # exclusive create raises FileExistsError only for a file that was
+            # there before: never ours, never touched.
+            self._conn.rollback()
+            if (
+                written is not None
+                and not isinstance(exc, FileExistsError)
+                and os.path.exists(written)
+            ):
+                exc.add_note(self._retire_written_manifest(written))
+            with contextlib.suppress(sqlite3.Error):
+                self._drop_sender_scratch()
+            raise
+        self._finish_committed_reference_work()
+        return report
+
+    @staticmethod
+    def _retire_written_manifest(path: str) -> str:
+        """Set aside a manifest whose removals were rolled back; say where."""
+        try:
+            retired = retire_manifest(path)
+        except OSError as exc:
+            return (
+                "the manifest %s lists removals that were rolled back, and "
+                "renaming it failed: %s" % (path, exc)
+            )
+        return (
+            "the manifest this run wrote was renamed to %s: the removals it "
+            "lists were rolled back" % retired
+        )
+
+    def _finish_committed_reference_work(self) -> None:
+        """Drop the scratch after a COMMIT, best-effort.
+
+        The work is committed by now; a cleanup error must not be reported as
+        a failed repair (review, 14.11.2026). A reference left attached is
+        closed with the connection, and a later ATTACH fails loudly.
+        """
+        with contextlib.suppress(sqlite3.Error):
+            self._drop_sender_scratch()
+
+    def _attach_reference(self, operation: str, reference_path: str) -> None:
+        """Check the target's columns, then attach the reference as ``wv_ref``.
+
+        Raises:
+            ValueError: If the target lacks a column the matching reads.
+        """
+        missing = self._missing_requirements(_SENDER_TARGET_NEEDS)
+        if missing:
+            raise ValueError(
+                "cannot %s: target lacks %s" % (operation, ", ".join(missing))
+            )
+        self._conn.execute(
+            "ATTACH DATABASE ? AS wv_ref",
+            (self._readonly_uri(Path(reference_path).resolve()),),
+        )
+
+    def _stage_reference_matches(self, require_content: bool) -> str:
+        """Fill the candidate and match temp tables from ``wv_ref``.
+
+        Args:
+            require_content: Refuse a reference that holds no text.
+
+        Returns:
+            The reference kind.
+
+        Raises:
+            ValueError: If the reference is unrecognised, or holds no text
+                while ``require_content`` is set.
+        """
+        kind, by_content = self._detect_sender_reference(self._conn, "wv_ref")
+        if require_content and not by_content:
+            table, columns = _SENDER_CONTENT_COLUMNS[kind]
+            raise ValueError(_NO_TEXT_REFERENCE % (table, "/".join(columns)))
+        self._conn.execute(_SENDER_WANT_SQL, ("g.us",))
+        self._conn.execute(
+            "CREATE TEMP TABLE _wv_sender_match "
+            "(mid INTEGER, sender TEXT, how TEXT, ref_row INTEGER, "
+            "claimed INTEGER)"
+        )
+        self._conn.execute(_SENDER_KEY_SQL[kind])
+        if by_content:
+            self._conn.execute(_SENDER_CLAIMED_SQL, ("g.us",))
+            self._conn.execute(
+                "CREATE INDEX temp._wv_sender_claimed_k "
+                "ON _wv_sender_claimed (chat, key_id)"
+            )
+            self._conn.execute(_SENDER_CONTENT_SQL[kind])
+        return kind
+
+    def _rekeyed_copies(
+        self, report: RekeyedDuplicateReport, kind: str
+    ) -> Dict[int, Removal]:
+        """``{copy _id: (chat, copy key, original key)}`` for proven copies.
+
+        Counts :attr:`~RekeyedDuplicateReport.suspected` and every copy kept
+        for its own reason; reference pointers are checked afterwards.
+        """
+        _found, _shared, duplicates = self._sender_matches()
+        report.suspected = len(duplicates)
+        ref_rows: Dict[int, Set[int]] = {}
+        row_users: Dict[int, Set[int]] = {}
+        originals: Dict[int, Set[Tuple[int, str, int]]] = {}
+        for mid, ref_row, oid, okey, agrees in self._conn.execute(_DUP_PAIR_SQL[kind]):
+            row_users.setdefault(ref_row, set()).add(mid)
+            ref_rows.setdefault(mid, set()).add(ref_row)
+            if oid is not None:
+                originals.setdefault(mid, set()).add((oid, okey, agrees))
+        known_own_key = {mid for (mid,) in self._conn.execute(_DUP_OWN_KEY_SQL[kind])}
+        stars = self._starred_rows()
+        where = {
+            mid: (chat, key_id)
+            for mid, chat, key_id in self._conn.execute(
+                "SELECT mid, chat, key_id FROM temp._wv_sender_want"
+            )
+        }
+        removable: Dict[int, Removal] = {}
+        for mid in sorted(duplicates):
+            chat, key = where[mid]
+            rows = ref_rows[mid]
+            found = originals.get(mid, set())
+            # Ambiguous: a copy with no key (its removal could never be
+            # accounted for), one the reference knows by its own key, more
+            # than one reference row, a row another copy shares, or not
+            # exactly one incoming original.
+            if (
+                not key
+                or mid in known_own_key
+                or len(rows) != 1
+                or len(row_users[min(rows)]) != 1
+                or len(found) != 1
+            ):
+                report.kept_ambiguous += 1
+                continue
+            oid, okey, agrees = found.pop()
+            # A star lives on the copy's own row: one its original lacks
+            # would be lost with it (none on v5 -- cheap insurance).
+            if not agrees or stars.get(mid, 0) > stars.get(oid, 0):
+                report.kept_differs += 1
+                continue
+            removable[mid] = (chat, key, okey)
+        return removable
+
+    def _starred_rows(self) -> Dict[int, int]:
+        """``{message _id: starred}`` for starred messages (empty if no column)."""
+        if "starred" not in self._columns(self._conn, "message"):
+            return {}
+        return dict(
+            self._conn.execute(
+                "SELECT _id, starred FROM message WHERE COALESCE(starred, 0) <> 0"
+            )
+        )
+
+    def _referenced_copies(self, removable: Dict[int, Removal]) -> Set[int]:
+        """The copies something in this store points at -- never deleted.
+
+        A row pointer is any column named ``message_row_id`` or ending in
+        ``_message_row_id``, discovered from the schema; a reply points by
+        ``message_quoted.key_id``. With no triggers and no foreign keys in a
+        WhatsApp-written store, nothing else would notice a dangling one.
+        """
+        self._conn.execute(
+            "CREATE TEMP TABLE _wv_dup_drop (sid INTEGER PRIMARY KEY, skey TEXT)"
+        )
+        self._conn.executemany(
+            "INSERT INTO temp._wv_dup_drop (sid, skey) VALUES (?, ?)",
+            [(sid, entry[1]) for sid, entry in removable.items()],
+        )
+        hit: Set[int] = set()
+        for table, col in self._pointer_columns("message_row_id"):
+            hit.update(
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT DISTINCT d.sid FROM temp._wv_dup_drop d "
+                    "JOIN %s t ON t.%s = d.sid"
+                    % (self._q(table), self._q(col))  # nosec B608 - quoted names
+                )
+            )
+        if "key_id" in self._columns(self._conn, "message_quoted"):
+            hit.update(
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT DISTINCT d.sid FROM temp._wv_dup_drop d "
+                    "JOIN message_quoted q ON q.key_id = d.skey"
+                )
+            )
+        return hit
+
+    def _delete_rekeyed_copies(self, removable: Dict[int, Removal]) -> int:
+        """Delete the proven copies; returns how many rows went."""
+        return self._conn.executemany(
+            "DELETE FROM message WHERE _id = ? AND from_me = 0 "
+            "AND sender_jid_row_id IS NULL",
+            [(sid,) for sid in sorted(removable)],
+        ).rowcount
+
     def _drop_sender_scratch(self) -> None:
-        """Drop the backfill's temp tables and detach the reference."""
+        """Drop the matching's temp tables and detach the reference."""
         for table in (
             "_wv_sender_want",
             "_wv_sender_match",
             "_wv_sender_name",
             "_wv_sender_claimed",
+            "_wv_dup_drop",
         ):
             self._conn.execute("DROP TABLE IF EXISTS temp.%s" % table)
         self._conn.execute("DETACH DATABASE wv_ref")

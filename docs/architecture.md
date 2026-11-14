@@ -12,6 +12,8 @@ importantly — **exactly what the two guarantees do and do not prove**.
 | `Utility/acquisition.py` | Get archives off devices: ADB (Android), iTunes/Finder backup (iOS), manual file import. Pure stdlib (`subprocess`, `sqlite3`, `plistlib`) | **Yes** |
 | `Utility/decryptor.py` | crypt14 / crypt15 detection, decryption, and crypt15 re-encryption — including the keyless 16-byte container seal (`compute_seal` / `verify_seal`) that WhatsApp's own importer enforces, see [restore-reality.md §3a](restore-reality.md). Uses `pycryptodomex` | **Yes** |
 | `Utility/reconciler.py` | Merge N `msgstore.db` archives into one canonical store; the zero-loss proof; the gap report; and the opt-in payload pre-flight / repair (`preflight()`, `repair()`, see [restore-reality.md §5a](restore-reality.md)) that no command calls for you. Pure `sqlite3` | **Yes** |
+| `Utility/removal_manifest.py` | The manifest a re-keyed-duplicate removal writes (exclusive create, fsync'ed before the removal commits) and `verify --accept-removed` reads; a rolled-back run's manifest is renamed to `*.rolled-back.json`. Pure stdlib | **Yes** |
+| `Utility/sqlite_uri.py` | Read-only SQLite URIs that create nothing beside the file (`immutable=1` whenever that hides nothing) | **Yes** |
 | `Utility/Utils.py` | Small helpers (emoji font markup, path quoting) | **Yes** |
 | `Utility/observer.py` | Observer base class for the GUI's MVC wiring | **Yes** |
 | `wv.py` | The CLI. Wires the three modules above behind `acquire`, `decrypt`, `reconcile`, `gaps`, `verify`, `view` | **Yes** |
@@ -104,7 +106,34 @@ SELECT j.raw_string, t.key_id
   JOIN main.jid  j ON j._id = c.jid_row_id
 ```
 
-`PASS` means this difference is **empty for every source**.
+`PASS` means this difference is **empty for every source** — unless removal
+manifests are passed, see the next subsection.
+
+### With removal manifests (`--accept-removed`, since 2026-11-14)
+
+`wv.py repair --drop-rekeyed-duplicates-from` deletes re-keyed copies and
+records each one as `(chat, removed key_id, kept key_id)` in a manifest.
+Against the source that carried the copies the plain proof then FAILS —
+correctly: by key, a removal and a loss look the same. With
+`--accept-removed MANIFEST` an absent pair is accounted for only when the
+proof can re-check the repair's own rule against the files:
+
+- the absent source row is an incoming group message (`@g.us`) with no sender
+  and non-empty text;
+- the named original is still in that chat of the target: incoming, the only
+  incoming row carrying its key, named by no other manifest entry;
+- original and absent row carry the identical text at the identical instant
+  (to the millisecond).
+
+Any other absent pair still fails, and the PASS line says how many pairs were
+accounted for this way. What this mode **cannot** prove is that the named
+original is the copy's *own* original: two distinct messages with identical
+text at the identical millisecond would pass. That tie came from the
+reference store the repair used — which must be the store the copies were
+converted from. So in this mode `PASS` means "every absent pair is either
+present or a removal the repair's rule accounts for", not set containment.
+A manifest that cannot be read is refused with exit 2, never read as "nothing
+was removed".
 
 ### ✅ What this proves
 
@@ -125,8 +154,9 @@ Read this list before quoting a `PASS` as evidence of anything broader.
 
 1. **Field fidelity.** Only the identity pair is compared. If a merged row's text,
    timestamp, sender, status, or media pointer were copied incorrectly, truncated,
-   or mangled, the proof **still passes**. There is no content-level comparison
-   anywhere in this repository.
+   or mangled, the proof **still passes**. The plain proof compares no content
+   at all; only the manifest mode above compares text and instant, and only
+   for the absent pairs a manifest names.
 2. **Count (multiset) equality.** It is a **set** proof. Rows sharing one identity
    pair collapse to a single element — which is possible for `NULL`-`key_id` rows.
    If a source had several such rows and only one reached the target, the proof
@@ -238,7 +268,7 @@ entry — it does not raise.
 |---|---|
 | `0` | Success |
 | `1` | Operational failure — bad input, unreadable archive, zero-loss proof failed, **or** `gaps` found a gap (diff-like, not an error) |
-| `2` | Bad usage — argparse errors, or a `--key` that cannot be resolved |
+| `2` | Bad usage — argparse errors, a `--key` that cannot be resolved, or a `verify --accept-removed` manifest that cannot be read |
 | `130` | Interrupted (Ctrl-C); `128 + SIGINT` by shell convention |
 
 Operational failures print a single `error: …` line and **never** a Python

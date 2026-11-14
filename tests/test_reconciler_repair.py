@@ -34,6 +34,9 @@ from Utility.reconciler import (
     RepairOptions,
     RepairReport,
 )
+import Utility.reconciler as reconciler_module
+from Utility import removal_manifest
+from Utility.removal_manifest import read_manifest
 
 ALICE = "alice@s.whatsapp.net"
 BOB = "bob@s.whatsapp.net"
@@ -3336,3 +3339,785 @@ def test_a_handle_that_must_not_bootstrap_refuses_a_non_msgstore(tmp_path):
     with pytest.raises(ValueError, match="does not exist"):
         Reconciler(str(missing), bootstrap=False)
     assert not missing.exists()
+
+
+# ===========================================================================
+# 12. Re-keyed duplicates -- removal, and the zero-loss proof that survives it
+# ===========================================================================
+#
+# Measured 14.11.2026 on the campaign's v5 payload: 1,709 incoming group
+# messages are second copies of iPhone messages the merge ALSO holds under
+# their original id (a converter re-keyed them and dropped the sender); 1,603
+# carry text identical to their original -- and the identical instant, to the
+# millisecond, in all 1,603 pairs. The owner approved removing those. A copy
+# is removed only when the reference ties it to exactly one original that
+# carries the reference row's key, text and instant agree exactly, and nothing
+# in the store points at the copy. Content cannot prove identity: a message
+# the reference lacks that has an identical twin at the identical millisecond
+# would be taken for a copy -- the reference must be the store the copies were
+# converted from.
+
+DUP_T = 1_700_000_000_000
+REFERENCE_KINDS = ("ios", "android")
+
+
+def _dup_reference(tmp_path, kind, rows, other=()):
+    """A reference store of ``kind`` holding ``rows`` in GROUP.
+
+    ``rows`` and ``other`` (rows in OTHER_GROUP) are
+    ``(pk, member, key, offset_ms, text)``; member 1 is LID_A, 2 is LID_B.
+    """
+    if kind == "ios":
+        return build(
+            tmp_path / "ChatStorage.sqlite",
+            IOS_SCHEMA,
+            (
+                ("INSERT INTO ZWACHATSESSION VALUES (?,?)", (1, GROUP)),
+                ("INSERT INTO ZWACHATSESSION VALUES (?,?)", (2, OTHER_GROUP)),
+                ("INSERT INTO ZWAGROUPMEMBER VALUES (?,?)", (1, LID_A)),
+                ("INSERT INTO ZWAGROUPMEMBER VALUES (?,?)", (2, LID_B)),
+            )
+            + tuple(
+                _ios_row(pk, chat, m, key, (DUP_T + off) / 1000 - APPLE_EPOCH, text)
+                for chat, spec in ((1, rows), (2, other))
+                for pk, m, key, off, text in spec
+            ),
+        )
+    return build(
+        tmp_path / "reference.db",
+        REPAIR_SCHEMA,
+        (
+            jid_row(41, GROUP, server="g.us"),
+            jid_row(42, OTHER_GROUP, server="g.us"),
+            jid_row(46, LID_A, server="lid"),
+            jid_row(47, LID_B, server="lid"),
+            chat_row(900, 41, "Group"),
+            chat_row(901, 42, "Other"),
+        )
+        + tuple(
+            _text_msg(pk, chat, key, text, DUP_T + off, sender=45 + m)
+            for chat, spec in ((900, rows), (901, other))
+            for pk, m, key, off, text in spec
+        ),
+    )
+
+
+def message_ids(path):
+    """Sorted message ``_id`` list."""
+    return [r[0] for r in query(path, "SELECT _id FROM message ORDER BY _id")]
+
+
+def _dup_fixture(tmp_path, kind):
+    """One removable copy and one of every reason to keep a copy."""
+    t = DUP_T
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "ORIG-1", "hello", t, sender=6),
+            _text_msg(2, 100, "RK-2", "hello", t),  # REMOVED
+            _text_msg(3, 100, "ORIG-3", None, t),  # bare event stub
+            _text_msg(4, 100, "RK-4", "subject", t),  # kept: text differs
+            _text_msg(5, 100, "ORIG-5", "late", t + 1, sender=6),
+            _text_msg(6, 100, "RK-6", "late", t),  # kept: 1 ms from its original
+            _text_msg(7, 100, "ORIG-7", "ok", t, sender=6),
+            _text_msg(8, 100, "ORIG-8", "ok", t + 200, sender=7),
+            _text_msg(9, 100, "RK-9", "ok", t + 100),  # kept: two reference rows
+            _text_msg(10, 100, "ORIG-10", "pinned", t, sender=6),
+            _text_msg(11, 100, "RK-11", "pinned", t),  # kept: a receipt row
+            _text_msg(12, 100, "RK-12", "twice", t),  # kept: shares its
+            _text_msg(13, 100, "RK-13", "twice", t + 300),  # reference row
+            _text_msg(14, 100, "ORIG-14", "twice", t, sender=6),
+            _text_msg(15, 100, "RK-15", "orphan", t),  # no reference row
+            _text_msg(16, 200, "RK-16", "hello", t),  # not a group
+            _text_msg(17, 100, "RK-17", "hello", t, from_me=1),  # own message
+            _text_msg(18, 100, "ORIG-18", "react", t, sender=6),
+            _text_msg(19, 100, "RK-19", "react", t),  # kept: a reaction's parent
+            _text_msg(20, 100, "ORIG-20", "nokey", t, sender=6),
+            _text_msg(21, 100, None, "nokey", t),  # kept: the copy has no key
+            _text_msg(22, 100, "ORIG-22", "known", t, sender=6),
+            _text_msg(23, 100, "RK-23", "known", t),  # kept: reference knows its key
+            (
+                "INSERT INTO receipt_user (_id, message_row_id, "
+                "receipt_user_jid_row_id) VALUES (1, 11, 6)",
+                (),
+            ),
+            (
+                "CREATE TABLE message_add_on "
+                "(_id INTEGER PRIMARY KEY, parent_message_row_id INTEGER)",
+                (),
+            ),
+            ("INSERT INTO message_add_on VALUES (1, 19)", ()),
+        ),
+    )
+    reference = _dup_reference(
+        tmp_path,
+        kind,
+        (
+            (1, 1, "ORIG-1", 400, "hello"),
+            (3, 1, "ORIG-3", 0, "subject"),
+            (5, 1, "ORIG-5", 0, "late"),
+            (7, 1, "ORIG-7", 0, "ok"),
+            (8, 2, "ORIG-8", 200, "ok"),
+            (10, 1, "ORIG-10", 0, "pinned"),
+            (14, 1, "ORIG-14", 100, "twice"),
+            (18, 1, "ORIG-18", 0, "react"),
+            (20, 1, "ORIG-20", 0, "nokey"),
+            (22, 1, "ORIG-22", 0, "known"),
+        ),
+        other=((40, 1, "RK-23", 90_000, "elsewhere"),),
+    )
+    return target, reference
+
+
+@pytest.mark.parametrize("kind", REFERENCE_KINDS)
+def test_drop_rekeyed_duplicates_removes_only_proven_copies(tmp_path, kind):
+    """One copy proven and removed; every other copy kept, with its reason."""
+    target, reference = _dup_fixture(tmp_path, kind)
+    assert Reconciler.duplicate_reference_kind(reference) == kind
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+        again = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+
+    assert report.reference_kind == kind
+    assert report.suspected == 10
+    assert report.removed == 1
+    assert report.kept_differs == 2  # the event stub; the original 1 ms away
+    # two reference rows; one row shared by two copies; no key; own key known
+    assert report.kept_ambiguous == 5
+    assert report.kept_referenced == 2  # a receipt row; a reaction's parent
+    assert report.removals == [(GROUP, "RK-2", "ORIG-1")]
+    assert message_ids(target) == [1] + list(range(3, 24))
+    assert senders(target)[1] == 6  # the original keeps its sender
+    # idempotent: the removed copy is gone, the kept ones are still kept
+    assert (again.suspected, again.removed, again.removals) == (9, 0, [])
+
+
+@pytest.mark.parametrize("kind", REFERENCE_KINDS)
+def test_two_reference_rows_keep_a_copy_even_with_one_original(tmp_path, kind):
+    """The row check alone: the second row's key is carried by an OUTGOING
+    message, so there is exactly one incoming original."""
+    t = DUP_T
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "ORIG-A", "ok", t, sender=6),
+            _text_msg(2, 100, "ORIG-B", "ok", t + 200, from_me=1),
+            _text_msg(3, 100, "RK-3", "ok", t),
+        ),
+    )
+    reference = _dup_reference(
+        tmp_path, kind, ((1, 1, "ORIG-A", 0, "ok"), (2, 2, "ORIG-B", 200, "ok"))
+    )
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+    assert (report.suspected, report.removed, report.kept_ambiguous) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("kind", REFERENCE_KINDS)
+def test_two_originals_keep_a_copy_even_with_one_reference_row(tmp_path, kind):
+    """The original check alone: two incoming rows carry the reference key."""
+    t = DUP_T
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "ORIG-1", "ok", t, sender=6),
+            _text_msg(2, 100, "ORIG-1", "ok", t, sender=7),
+            _text_msg(3, 100, "RK-3", "ok", t),
+        ),
+    )
+    reference = _dup_reference(tmp_path, kind, ((1, 1, "ORIG-1", 0, "ok"),))
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+    assert (report.suspected, report.removed, report.kept_ambiguous) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("kind", REFERENCE_KINDS)
+def test_a_copy_whose_reference_key_only_an_outgoing_message_carries_is_kept(
+    tmp_path, kind
+):
+    """No incoming original means nothing proves the copy redundant."""
+    t = DUP_T
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "ORIG-1", "hello", t, from_me=1),
+            _text_msg(2, 100, "RK-2", "hello", t),
+        ),
+    )
+    reference = _dup_reference(tmp_path, kind, ((1, 1, "ORIG-1", 400, "hello"),))
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+    assert (report.suspected, report.removed, report.kept_ambiguous) == (1, 0, 1)
+    assert message_ids(target) == [1, 2]
+
+
+@pytest.mark.parametrize("original_star, removed", [(0, 0), (1, 1)])
+def test_a_star_only_the_copy_carries_keeps_the_copy(
+    tmp_path, original_star, removed
+):
+    """A star lives on the copy's own row: deleting it alone would lose it.
+
+    Measured 14.11.2026: none of the 1,603 v5 copies carries one (starred is
+    NULL on every copy, 0 on every original) -- this is cheap insurance.
+    """
+    t = DUP_T
+    target = _sender_target(
+        tmp_path,
+        (
+            _text_msg(1, 100, "ORIG-1", "hello", t, sender=6),
+            _text_msg(2, 100, "RK-2", "hello", t),
+            ("ALTER TABLE message ADD COLUMN starred INTEGER", ()),
+            ("UPDATE message SET starred = 1 WHERE _id = 2", ()),
+            ("UPDATE message SET starred = ? WHERE _id = 1", (original_star,)),
+        ),
+    )
+    reference = _dup_reference(tmp_path, "ios", ((1, 1, "ORIG-1", 400, "hello"),))
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+    assert (report.suspected, report.removed, report.kept_differs) == (
+        1,
+        removed,
+        1 - removed,
+    )
+
+
+def test_a_copy_another_message_quotes_by_key_is_kept(tmp_path):
+    """A reply quotes by key_id, not by row id -- still a reference."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    con = sqlite3.connect(target)
+    con.execute("ALTER TABLE message_quoted ADD COLUMN key_id TEXT")
+    con.execute(
+        "INSERT INTO message_quoted (message_row_id, sender_jid_row_id, key_id) "
+        "VALUES (17, NULL, 'RK-2')"
+    )
+    con.commit()
+    con.close()
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+    assert (report.removed, report.kept_referenced) == (0, 3)
+    assert 2 in message_ids(target)
+
+
+def test_the_manifest_is_durable_before_the_removal_commits(tmp_path, monkeypatch):
+    """Written and fsync'ed while the DELETE is still uncommitted."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    manifest = tmp_path / "removed.json"
+    seen, synced = [], []
+    real_write = reconciler_module.write_manifest
+
+    def watching_write(path, ref, removals):
+        # another connection still sees the copy: nothing is committed yet
+        seen.append(query(target, "SELECT COUNT(*) FROM message WHERE _id = 2"))
+        real_write(path, ref, removals)
+
+    monkeypatch.setattr(reconciler_module, "write_manifest", watching_write)
+    monkeypatch.setattr(
+        removal_manifest.os, "fsync", lambda fd: synced.append(fd)
+    )
+    rec = opened(target)
+    try:
+        rec.drop_rekeyed_duplicates(reference, manifest_path=str(manifest))
+    finally:
+        rec.close()
+    assert seen == [[(1,)]]
+    assert synced, "the manifest was not fsync'ed"
+    assert read_manifest(str(manifest)) == [(GROUP, "RK-2", "ORIG-1")]
+    assert 2 not in message_ids(target)
+
+
+def test_a_removal_that_fails_after_its_manifest_renames_the_manifest(
+    tmp_path, monkeypatch
+):
+    """A rolled-back removal must not leave a record of removals it undid."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    manifest = tmp_path / "removed.json"
+    real_write = reconciler_module.write_manifest
+
+    def write_then_fail(path, ref, removals):
+        real_write(path, ref, removals)
+        raise OSError("simulated: the disk filled up")
+
+    monkeypatch.setattr(reconciler_module, "write_manifest", write_then_fail)
+    rec = opened(target)
+    try:
+        with pytest.raises(OSError, match="simulated") as caught:
+            rec.drop_rekeyed_duplicates(reference, manifest_path=str(manifest))
+        attached = [r[1] for r in rec._conn.execute("PRAGMA database_list")]
+    finally:
+        rec.close()
+    retired = tmp_path / "removed.rolled-back.json"
+    assert not manifest.exists()
+    assert retired.exists()
+    assert any(str(retired) in note for note in caught.value.__notes__)
+    assert "wv_ref" not in attached
+    assert message_ids(target) == list(range(1, 24))
+
+
+def test_a_write_that_fails_before_creating_the_manifest_renames_nothing(
+    tmp_path, monkeypatch
+):
+    """No file of this run exists, so there is nothing to set aside."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    manifest = tmp_path / "removed.json"
+
+    def fail_at_open(path, ref, removals):
+        raise PermissionError("simulated: the folder is read-only")
+
+    monkeypatch.setattr(reconciler_module, "write_manifest", fail_at_open)
+    rec = opened(target)
+    try:
+        with pytest.raises(PermissionError) as caught:
+            rec.drop_rekeyed_duplicates(reference, manifest_path=str(manifest))
+    finally:
+        rec.close()
+    assert not getattr(caught.value, "__notes__", None)
+    assert sorted(p.name for p in tmp_path.glob("removed*")) == []
+    assert message_ids(target) == list(range(1, 24))
+
+
+def test_a_manifest_that_cannot_be_set_aside_is_named_in_the_error(
+    tmp_path, monkeypatch
+):
+    """Renaming can fail too; the error then says which file is stale."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    manifest = tmp_path / "removed.json"
+    real_write = reconciler_module.write_manifest
+
+    def write_then_fail(path, ref, removals):
+        real_write(path, ref, removals)
+        raise OSError("simulated: the disk filled up")
+
+    def cannot_rename(path):
+        raise OSError("simulated: the file is locked")
+
+    monkeypatch.setattr(reconciler_module, "write_manifest", write_then_fail)
+    monkeypatch.setattr(reconciler_module, "retire_manifest", cannot_rename)
+    rec = opened(target)
+    try:
+        with pytest.raises(OSError, match="disk filled up") as caught:
+            rec.drop_rekeyed_duplicates(reference, manifest_path=str(manifest))
+    finally:
+        rec.close()
+    (note,) = caught.value.__notes__
+    assert str(manifest) in note and "renaming it failed" in note
+    assert message_ids(target) == list(range(1, 24))
+
+
+def test_an_existing_manifest_stops_the_removal_with_nothing_deleted(tmp_path):
+    """Never overwrite: the existing file stays, the DELETE is rolled back."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    manifest = tmp_path / "removed.json"
+    manifest.write_text("an earlier run", encoding="utf-8")
+    rec = opened(target)
+    try:
+        with pytest.raises(FileExistsError):
+            rec.drop_rekeyed_duplicates(reference, manifest_path=str(manifest))
+        attached = [r[1] for r in rec._conn.execute("PRAGMA database_list")]
+    finally:
+        rec.close()
+    assert "wv_ref" not in attached
+    assert manifest.read_text(encoding="utf-8") == "an earlier run"
+    assert not (tmp_path / "removed.rolled-back.json").exists()
+    assert message_ids(target) == list(range(1, 24))
+
+
+def test_no_manifest_is_written_when_nothing_is_removed(tmp_path):
+    t = DUP_T
+    target = _sender_target(tmp_path, (_text_msg(1, 100, "RK-1", "x", t),))
+    reference = _dup_reference(tmp_path, "ios", ())
+    manifest = tmp_path / "removed.json"
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference, manifest_path=str(manifest))
+    finally:
+        rec.close()
+    assert (report.suspected, report.removed) == (0, 0)
+    assert not manifest.exists()
+
+
+def test_a_failed_cleanup_after_the_commit_still_reports_the_removal(
+    tmp_path, monkeypatch
+):
+    """The deletion is committed; a later cleanup error must not hide that."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+
+    def broken_cleanup(self):
+        raise sqlite3.OperationalError("simulated: cleanup failed")
+
+    monkeypatch.setattr(Reconciler, "_drop_sender_scratch", broken_cleanup)
+    rec = opened(target)
+    try:
+        report = rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+    assert report.removed == 1
+    assert 2 not in message_ids(target)
+
+
+def test_a_failed_cleanup_after_the_backfill_commit_still_reports_it(
+    tmp_path, monkeypatch
+):
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    reference = _android_reference(tmp_path, (msg_row(1, 900, "K1", sender_jid=46),))
+
+    def broken_cleanup(self):
+        raise sqlite3.OperationalError("simulated: cleanup failed")
+
+    monkeypatch.setattr(Reconciler, "_drop_sender_scratch", broken_cleanup)
+    rec = opened(target)
+    try:
+        report = rec.backfill_group_senders(reference)
+    finally:
+        rec.close()
+    assert report.filled == 1
+    assert senders(target) == {1: 6}
+
+
+def test_drop_rekeyed_duplicates_needs_a_reference_that_holds_text(tmp_path):
+    """Without text there is no content tie, so there is no removal."""
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    reference = _android_reference(
+        tmp_path, (), schema=REPAIR_SCHEMA.replace("    text_data TEXT,\n", "", 1)
+    )
+    with pytest.raises(ValueError, match="holds no message text"):
+        Reconciler.duplicate_reference_kind(reference)
+    rec = opened(target)
+    try:
+        with pytest.raises(ValueError, match="holds no message text"):
+            rec.drop_rekeyed_duplicates(reference)
+        attached = [r[1] for r in rec._conn.execute("PRAGMA database_list")]
+    finally:
+        rec.close()
+    assert "wv_ref" not in attached
+    assert message_ids(target) == [1]
+
+
+def test_drop_rekeyed_duplicates_refuses_a_read_only_handle(tmp_path):
+    target = _sender_target(tmp_path, (msg_row(1, 100, "K1"),))
+    rec = Reconciler(target, read_only=True)
+    try:
+        with pytest.raises(ValueError, match="read-only"):
+            rec.drop_rekeyed_duplicates(target)
+    finally:
+        rec.close()
+
+
+def test_drop_rekeyed_duplicates_names_what_the_target_lacks(tmp_path):
+    target = build(
+        tmp_path / "noserver.db",
+        """
+        CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
+        CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER);
+        CREATE TABLE message (
+            _id INTEGER PRIMARY KEY, chat_row_id INTEGER, key_id TEXT,
+            from_me INTEGER, sender_jid_row_id INTEGER, timestamp INTEGER,
+            text_data TEXT);
+        CREATE TABLE message_media (message_row_id INTEGER PRIMARY KEY);
+        """,
+    )
+    reference = _dup_reference(tmp_path, "ios", ())
+    rec = opened(target)
+    try:
+        with pytest.raises(
+            ValueError,
+            match=r"cannot drop re-keyed duplicates: target lacks jid\.server",
+        ):
+            rec.drop_rekeyed_duplicates(reference)
+    finally:
+        rec.close()
+
+
+def test_an_interrupt_during_the_removal_rolls_back_and_detaches(
+    tmp_path, monkeypatch
+):
+    """Ctrl-C after the DELETE ran: rolled back, scratch dropped, detached."""
+    target, reference = _dup_fixture(tmp_path, "ios")
+    original = Reconciler._delete_rekeyed_copies
+
+    def interrupted(self, removable):
+        original(self, removable)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Reconciler, "_delete_rekeyed_copies", interrupted)
+    rec = opened(target)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            rec.drop_rekeyed_duplicates(reference)
+        attached = [r[1] for r in rec._conn.execute("PRAGMA database_list")]
+        scratch = rec._conn.execute(
+            "SELECT name FROM temp.sqlite_master WHERE name LIKE '_wv_%'"
+        ).fetchall()
+    finally:
+        rec.close()
+    assert "wv_ref" not in attached
+    assert scratch == []
+    assert message_ids(target) == list(range(1, 24))
+
+
+# -- the proof -----------------------------------------------------------------
+
+
+def _proof_store(tmp_path, name, rows):
+    """A store with GROUP (chat 100), OTHER_GROUP (101), ALICE (200) and ``rows``."""
+    return build(
+        tmp_path / name,
+        REPAIR_SCHEMA,
+        (
+            jid_row(1, ALICE),
+            jid_row(5, GROUP, server="g.us"),
+            jid_row(9, OTHER_GROUP, server="g.us"),
+            chat_row(100, 5, "Group"),
+            chat_row(101, 9, "Other"),
+            chat_row(200, 1, "Alice"),
+        )
+        + tuple(rows),
+    )
+
+
+def _proof(tmp_path, label, source_rows, target_rows, accepted, sources=1):
+    """``(ok, missing, accepted)`` of the target against ``sources`` copies of
+    a source built from ``source_rows``."""
+    paths = [
+        _proof_store(tmp_path, "%s-source-%d.db" % (label, n), source_rows)
+        for n in range(sources)
+    ]
+    target = _proof_store(tmp_path, "%s-target.db" % label, target_rows)
+    rec = opened(target)
+    try:
+        result = rec.verify_zero_loss_detail(paths, accepted)
+    finally:
+        rec.close()
+    return (result.ok, result.missing, result.accepted)
+
+
+ORIGINAL = _text_msg(1, 100, "ORIG-1", "hello", DUP_T, sender=6)
+COPY = _text_msg(2, 100, "RK-2", "hello", DUP_T)
+ENTRY = (GROUP, "RK-2", "ORIG-1")
+
+
+def test_the_proof_accepts_a_removed_copy_while_its_original_stands(tmp_path):
+    assert _proof(tmp_path, "good", (ORIGINAL, COPY), (ORIGINAL,), [ENTRY]) == (
+        True,
+        0,
+        1,
+    )
+    # without the manifest the removal is a loss, exactly as before
+    assert _proof(tmp_path, "bare", (ORIGINAL, COPY), (ORIGINAL,), []) == (
+        False,
+        1,
+        0,
+    )
+    # the same removal carried by two sources is one removal, not two
+    assert _proof(
+        tmp_path, "twice", (ORIGINAL, COPY), (ORIGINAL,), [ENTRY], sources=2
+    ) == (True, 0, 1)
+
+
+@pytest.mark.parametrize(
+    "why, source_rows, target_rows, accepted",
+    [
+        ("kept key absent", (ORIGINAL, COPY), (ORIGINAL,), [(GROUP, "RK-2", "NOPE")]),
+        ("other chat", (ORIGINAL, COPY), (ORIGINAL,), [(OTHER_GROUP, "RK-2", "ORIG-1")]),
+        (
+            "kept text differs",
+            (ORIGINAL, COPY),
+            (_text_msg(1, 100, "ORIG-1", "HELLO", DUP_T, sender=6),),
+            [ENTRY],
+        ),
+        (
+            "kept 1 ms away",
+            (ORIGINAL, COPY),
+            (_text_msg(1, 100, "ORIG-1", "hello", DUP_T + 1, sender=6),),
+            [ENTRY],
+        ),
+        (
+            "kept is outgoing",
+            (ORIGINAL, COPY),
+            (_text_msg(1, 100, "ORIG-1", "hello", DUP_T, from_me=1),),
+            [ENTRY],
+        ),
+        (
+            "kept text differs; an outgoing row with its key matches",
+            (ORIGINAL, COPY),
+            (
+                _text_msg(1, 100, "ORIG-1", "HELLO", DUP_T, sender=6),
+                _text_msg(3, 100, "ORIG-1", "hello", DUP_T, from_me=1),
+            ),
+            [ENTRY],
+        ),
+        (
+            "kept key carried twice",
+            (ORIGINAL, COPY),
+            (ORIGINAL, _text_msg(3, 100, "ORIG-1", "hello", DUP_T, sender=7)),
+            [ENTRY],
+        ),
+        (
+            "lost row has a sender",
+            (ORIGINAL, _text_msg(2, 100, "RK-2", "hello", DUP_T, sender=7)),
+            (ORIGINAL,),
+            [ENTRY],
+        ),
+        (
+            "lost row is outgoing",
+            (ORIGINAL, _text_msg(2, 100, "RK-2", "hello", DUP_T, from_me=1)),
+            (ORIGINAL,),
+            [ENTRY],
+        ),
+        (
+            "lost row text differs",
+            (ORIGINAL, _text_msg(2, 100, "RK-2", "goodbye", DUP_T)),
+            (ORIGINAL,),
+            [ENTRY],
+        ),
+        (
+            "lost row text differs, original sender-less too",
+            (
+                _text_msg(1, 100, "ORIG-1", "hello", DUP_T),
+                _text_msg(2, 100, "RK-2", "goodbye", DUP_T),
+            ),
+            (_text_msg(1, 100, "ORIG-1", "hello", DUP_T),),
+            [ENTRY],
+        ),
+        (
+            "not a group",
+            (
+                _text_msg(1, 200, "ORIG-1", "hello", DUP_T, sender=1),
+                _text_msg(2, 200, "RK-2", "hello", DUP_T),
+            ),
+            (_text_msg(1, 200, "ORIG-1", "hello", DUP_T, sender=1),),
+            [(ALICE, "RK-2", "ORIG-1")],
+        ),
+        (
+            "empty text",
+            (
+                _text_msg(1, 100, "ORIG-1", "", DUP_T, sender=6),
+                _text_msg(2, 100, "RK-2", "", DUP_T),
+            ),
+            (_text_msg(1, 100, "ORIG-1", "", DUP_T, sender=6),),
+            [ENTRY],
+        ),
+        (
+            "removed key named twice",
+            (ORIGINAL, COPY),
+            (ORIGINAL,),
+            [ENTRY, (GROUP, "RK-2", "ORIG-9")],
+        ),
+    ],
+)
+def test_every_way_a_manifest_entry_can_lie_fails_the_proof(
+    tmp_path, why, source_rows, target_rows, accepted
+):
+    """An entry accounts for an absent key only under the repair's own rule."""
+    assert _proof(tmp_path, "lie", source_rows, target_rows, accepted) == (
+        False,
+        1,
+        0,
+    ), why
+
+
+def test_one_original_never_accounts_for_two_removed_keys(tmp_path):
+    copy3 = _text_msg(3, 100, "RK-3", "hello", DUP_T)
+    assert _proof(
+        tmp_path,
+        "shared",
+        (ORIGINAL, COPY, copy3),
+        (ORIGINAL,),
+        [ENTRY, (GROUP, "RK-3", "ORIG-1")],
+    ) == (False, 2, 0)
+
+
+def test_a_valid_entry_never_covers_another_loss(tmp_path):
+    """One accepted removal plus one genuine loss is still a FAIL."""
+    lost = _text_msg(9, 100, "LOST-9", "something else", DUP_T + 9000, sender=7)
+    assert _proof(
+        tmp_path, "mixed", (ORIGINAL, COPY, lost), (ORIGINAL,), [ENTRY]
+    ) == (False, 1, 1)
+
+
+def test_an_entry_accounts_only_for_its_own_chat(tmp_path):
+    """The removed key is absent from two chats; the entry names one."""
+    elsewhere = (
+        _text_msg(5, 101, "X-1", "zzz", DUP_T, sender=6),
+        _text_msg(6, 101, "RK-2", "zzz", DUP_T),
+    )
+    assert _proof(
+        tmp_path,
+        "chats",
+        (ORIGINAL, COPY) + elsewhere,
+        (ORIGINAL, elsewhere[0]),
+        [ENTRY],
+    ) == (False, 1, 1)
+
+
+def test_a_source_without_the_columns_the_check_reads_accepts_nothing(tmp_path):
+    """No sender column: the manifest cannot be checked, so it covers nothing."""
+    bare_schema = REPAIR_SCHEMA.replace("    sender_jid_row_id INTEGER,\n", "", 1)
+    source = build(
+        tmp_path / "nosender.db",
+        bare_schema,
+        (
+            jid_row(5, GROUP, server="g.us"),
+            chat_row(100, 5, "Group"),
+            (
+                "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                "timestamp, text_data) VALUES (1, 100, 0, 'ORIG-1', ?, 'hello')",
+                (DUP_T,),
+            ),
+            (
+                "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                "timestamp, text_data) VALUES (2, 100, 0, 'RK-2', ?, 'hello')",
+                (DUP_T,),
+            ),
+        ),
+    )
+    target = _proof_store(tmp_path, "nosender-target.db", (ORIGINAL,))
+    rec = opened(target)
+    try:
+        result = rec.verify_zero_loss_detail([source], [ENTRY])
+    finally:
+        rec.close()
+    assert (result.ok, result.missing, result.accepted) == (False, 1, 0)
+
+
+def test_the_bare_proof_still_stops_at_the_first_lossy_source(tmp_path):
+    """Unchanged meaning: a loss is reported before a later source is opened."""
+    source = _proof_store(tmp_path, "lossy.db", (ORIGINAL, COPY))
+    target = _proof_store(tmp_path, "t.db", (ORIGINAL,))
+    rec = opened(target)
+    try:
+        assert rec.verify_zero_loss([source, str(tmp_path / "absent.db")]) is False
+    finally:
+        rec.close()
+
+
+def test_a_proof_survives_scratch_left_by_an_interrupted_one(tmp_path):
+    source = _proof_store(tmp_path, "s.db", (ORIGINAL,))
+    target = _proof_store(tmp_path, "t.db", (ORIGINAL,))
+    rec = opened(target)
+    try:
+        rec._conn.execute("CREATE TEMP TABLE _wv_accept (leftover TEXT)")
+        assert rec.verify_zero_loss([source]) is True
+        left = rec._conn.execute(
+            "SELECT name FROM temp.sqlite_master WHERE name LIKE '_wv_%'"
+        ).fetchall()
+    finally:
+        rec.close()
+    assert left == []

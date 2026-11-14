@@ -202,6 +202,25 @@ A set-based `EXCEPT` proof. Read [docs/architecture.md](docs/architecture.md) fo
 the exact scope of the claim — it proves identity-pair containment, **not** that
 every field of every row was copied faithfully.
 
+After `repair --drop-rekeyed-duplicates-from` (§7) the proof against the source
+that carried the removed copies fails — correctly, because by key a removal and
+a loss look the same. Pass the manifest that repair wrote:
+
+```bash
+python wv.py verify payload.db source.db --accept-removed payload.db.removed-duplicates.json
+```
+
+An absent key then counts as accounted for only under the repair's own rule,
+re-checked against the files: the absent row was an incoming group message
+with no sender, and its named original is still in the same chat — incoming,
+the only incoming row with its key, named by no other entry — with the
+identical text at the identical instant. Any other absent key fails the proof,
+and so does an entry that breaks any part of that rule. What the proof cannot
+check is that the named original is the copy's *own*: that tie came from the
+reference store the repair used (§7). Pass **every** manifest a payload has
+collected; a damaged one is refused with exit 2, never read as "nothing was
+removed".
+
 ### 5. Report gaps between a phone and the archive
 
 ```bash
@@ -292,6 +311,39 @@ messages twice, once under its original iPhone id. No row the phone wrote was
 touched. (An earlier version reported 2,742 filled: 1,676 of those fills had
 put an author on a duplicate.)
 
+```bash
+# then remove the re-keyed copies that reference ties to their originals
+python wv.py repair payload.db --drop-rekeyed-duplicates-from ChatStorage.sqlite
+```
+
+The reference must be **the store the copies were converted from**. A copy
+is deleted only when all of this holds: it is an incoming group message with
+no sender and a key, its content (same group, within 1 s, identical text)
+matches exactly one reference row, no other copy matches that row, and the
+reference does not hold the copy's own key; exactly one incoming message in
+the same chat carries that row's id — the original — with the identical text
+at the **identical instant, to the millisecond** (a converter writes both
+from one source row: true of all 1,603 v5 pairs); and nothing in the store
+points at the copy (every `message_row_id` / `*_message_row_id` column,
+discovered from the schema, plus `message_quoted.key_id`; a WhatsApp-written
+store has no triggers and no foreign keys, so a delete cascades nothing).
+Every other copy is kept and counted. Content cannot prove identity: a
+message the reference *lacks*, with an identical twin in the same group at
+the identical millisecond, would be taken for a copy — which is why the
+reference has to be the copies' own origin. The removals are written to
+`<payload>.removed-duplicates.json` (never overwritten — `_v2`, `_v3` …) and
+fsync'ed after the DELETE and before the commit, so a committed removal
+always has its record; a run that fails after writing it renames it to
+`*.rolled-back.json` and says so. `wv.py verify --accept-removed` needs every
+manifest (§4). Measured on a copy of the repaired v5 payload (2026-11-14):
+**1,603 of 1,709 removed**; the 106 kept are iPhone group events whose
+original is a bare system stub with no text. Row by row against the input,
+the only difference in 310 tables was those 1,603 deleted `message` rows —
+exactly the manifest's set, every original still present, 0 dangling pointers
+across 225 pointer columns — and the proof closed with the manifest (1,603
+accepted, 0 missing) and failed without it (1,603 missing). No genuine row
+was touched, and on the phone's own store the option is a no-op.
+
 ### 8. Check a backup's integrity seal (keyless)
 
 ```bash
@@ -317,9 +369,10 @@ python wv.py view msgstore.db.crypt15   # GUI prompts for the key, decrypts in m
 
 ## Tests and coverage
 
-The coverage-gated surface is exactly these six files: `Utility/reconciler.py`,
-`Utility/acquisition.py`, `Utility/decryptor.py`, `Utility/Utils.py`,
-`Utility/observer.py`, `wv.py`. Everything else — `main.py`, `View/`,
+The coverage-gated surface is every module under `Utility/` plus `wv.py` —
+today eight files: `Utility/reconciler.py`, `Utility/acquisition.py`,
+`Utility/decryptor.py`, `Utility/removal_manifest.py`, `Utility/sqlite_uri.py`,
+`Utility/Utils.py`, `Utility/observer.py`, `wv.py`. Everything else — `main.py`, `View/`,
 `Controller/`, `Model/`, `dbs/`, `decryption/`, `libs/` — is **outside** that
 gate. The Kivy UI has no automated tests; a few Kivy-free extractions under
 `Model/` do, but their coverage is not measured by the gate and is not claimed

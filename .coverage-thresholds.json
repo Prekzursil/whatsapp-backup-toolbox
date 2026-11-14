@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "Coverage SSOT for whatsapp-msgstore-viewer. The GATED app surface is exactly Utility/reconciler.py, Utility/acquisition.py, Utility/decryptor.py, Utility/Utils.py, Utility/observer.py and wv.py. The legacy Kivy GUI (main.py, View/, Controller/, Model/, dbs/, decryption/, libs/) is explicitly OUT of this gate and is tracked separately -- do NOT widen the gate by adding GUI paths, that inflates the number without testing anything. The mechanical enforcement point is the [tool.coverage] block in pyproject.toml (source = ['.'] minus an omit list, branch = true, fail_under = 100); this file is the declarative source of truth that the CI job 'coverage-gate' asserts pyproject still agrees with, so the three declarations of 100 cannot drift apart silently.",
+  "$comment": "Coverage SSOT for whatsapp-msgstore-viewer. The GATED app surface is exactly Utility/reconciler.py, Utility/acquisition.py, Utility/decryptor.py, Utility/Utils.py, Utility/observer.py, Utility/sqlite_uri.py, Utility/removal_manifest.py and wv.py (every Utility module: pyproject measures source = ['.'] minus the omit list, so a new Utility module is gated the moment it exists -- keep this list in step). The legacy Kivy GUI (main.py, View/, Controller/, Model/, dbs/, decryption/, libs/) is explicitly OUT of this gate and is tracked separately -- do NOT widen the gate by adding GUI paths, that inflates the number without testing anything. The mechanical enforcement point is the [tool.coverage] block in pyproject.toml (source = ['.'] minus an omit list, branch = true, fail_under = 100); this file is the declarative source of truth that the CI job 'coverage-gate' asserts pyproject still agrees with, so the three declarations of 100 cannot drift apart silently.",
   "scope": {
     "gated": [
       "Utility/reconciler.py",
@@ -8,6 +8,8 @@
       "Utility/decryptor.py",
       "Utility/Utils.py",
       "Utility/observer.py",
+      "Utility/sqlite_uri.py",
+      "Utility/removal_manifest.py",
       "wv.py"
     ],
     "excluded": [

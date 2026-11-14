@@ -883,6 +883,79 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
   merged message rows (and whatever points at them) and changes the key_id set
   the zero-loss proof is built on, so it is an owner decision.
 
+  *Removal (owner decision 14.11.2026: remove the 1,603, research the 106).*
+  `wv.py repair <payload> --drop-rekeyed-duplicates-from <reference>` deletes a
+  copy only when it matches exactly one reference row by content, no other copy
+  matches that row, the reference does not hold the copy's own key, exactly one
+  incoming message in the same chat carries the row's id with the identical
+  text at the identical instant (to the millisecond — true of all 1,603 v5
+  pairs: the converter wrote copy and original from one source row), and
+  nothing in the store points at the copy (225 `message_row_id`-shaped columns
+  discovered from the schema, plus `message_quoted.key_id`; both v5 and the
+  phone's own store have **0 triggers and 0 foreign keys**, so nothing else
+  would notice a dangling pointer). The removals are written to a manifest and
+  fsync'ed after the DELETE and before the commit. `wv.py verify
+  --accept-removed <manifest>` accounts for an absent key only under the
+  repair's own rule, re-checked against the files. Measured on a copy of the
+  repaired v5 payload: **1,603 of 1,709 removed, 106 kept** (text differs — the
+  group events), 0 ambiguous, 0 referenced. Against the input, row by row over
+  310 tables, the only difference was those 1,603 deleted `message` rows:
+  exactly the manifest's set, all incoming with no sender, all 1,603 originals
+  still present, 0 dangling pointers. The proof closed with the manifest (1,603
+  accepted, 0 missing) and failed without it (1,603 missing); the genuine-row
+  gate passed (0 phone-written rows touched, no schema object changed, the
+  input payload, the phone's store and the reference unchanged by sha256, no
+  `-wal` / `-shm` / `-journal` file created beside any of them), and on the
+  phone's own store the option was a no-op.
+
+  *What a fresh adversarial review found (14.11.2026, 4 lenses, every finding
+  checked by 3 independent refuters).* The first version tied copy and
+  original within 1 s, and its proof re-checked only chat, text and that
+  window. Both were too weak. A distinct sender-less message the reference
+  lacks, with an identical twin within 1 s, would have been deleted. Worse,
+  the proof would then have *accepted* that deletion. A hand-made manifest
+  entry could also hide a genuine loss behind any same-text message. Fixed:
+  the instant must now match to the millisecond. The proof re-checks the whole
+  rule: an incoming sender-less group row, an incoming original that is the
+  only carrier of its key, one entry per original. The ordering is now DELETE,
+  then manifest plus fsync, then COMMIT, and a manifest of a rolled-back run is
+  renamed. Measured on a scratch copy of the final code: each of 33 mutations
+  of these guards, the review's surviving ones included, turns a test red, on
+  both reference kinds where the guard has one. Re-run on the real payload
+  with the final code, the removal took the same 1,603 copies (identical
+  manifest set). The limit that remains is stated in README §7: content cannot
+  prove identity. A message the reference lacks, with an identical twin at the
+  identical millisecond, is still indistinguishable from a copy. The reference
+  must therefore be the store the copies were converted from.
+
+  *The 106 are the visible part of 1,884 bare system stubs* (measured
+  read-only, 14.11.2026). The phone's own store holds 42,673 type-7 (system)
+  messages and **every one** has a row in one of its 34 `message_system*`
+  tables: WhatsApp's own writer never leaves a bare stub. v5 holds **1,884**
+  type-7 messages with no such row — all merge-only (none in the phone's own
+  store), all matching an iPhone event-like row (`ZMESSAGETYPE` 6, 10 or 14) by
+  chat and id: the converter imported every iPhone event as a bare stub. The
+  106 are exactly the stubs whose iPhone row had text (64 shaped like a phone
+  number / jid, 42 like words — a subject or description); that text is what
+  became the re-keyed "message from nobody". The other 1,778 had no text. By
+  iPhone `(ZMESSAGETYPE, ZGROUPEVENTTYPE)`: (6, 2) 1,215, (10, 2) 255,
+  (6, 12) 194, (14, 2) 53, (6, 15) 33, (6, 30) 30, (6, 60) 26, and 22 rarer
+  pairs.
+
+  *No mapping to Android system rows can be learned from these stores.* The
+  iPhone and the phone share no message id (0 of the iPhone's 3,691 texts are
+  in the phone's own store). Matching events by group and instant instead finds
+  574 of 1,804 iPhone group events within 3 s of a phone system row, but every
+  unambiguous match lands on action_type 11, for five different iPhone event
+  types, and 408 iPhone events "match" 213 phone rows — bursts at one instant,
+  not a mapping. What WhatsApp does with a bare type-7 stub (skip it, show it as
+  unsupported, or fail on it) is **not checked**: the code that loads system
+  messages sits in four dex files of the 2.26.42.74 APK (`classes.dex`,
+  `classes3`, `classes6`, `classes7` — 75 / 18 / 33 / 39 occurrences of
+  `message_system`) that have not been decompiled. Until it is, converting the
+  stubs into proper system rows would be a guess about both the event's meaning
+  and the app's rendering, and is not done.
+
   A further 3,895 merged rows hold NULL where the native writer stores `0`
   (one-to-one chats and own messages); whether the app treats the two
   differently is unknown, and they are left alone.

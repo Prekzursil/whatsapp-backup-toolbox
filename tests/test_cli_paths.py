@@ -1976,3 +1976,228 @@ class TestVerifySealWorstVerdictOrdering:
         # ... and the reverse order agrees, so neither is order-dependent
         assert wv.main(["verify-seal", str(bad), str(missing)]) == 2
         capsys.readouterr()
+
+
+# ===========================================================================
+# repair --drop-rekeyed-duplicates-from, and verify --accept-removed
+# ===========================================================================
+
+
+class TestDuplicateRemovalCommand:
+    T_MS = 1700000000000
+    APPLE = 1700000000 - 978307200
+    IOS_SCHEMA = TestRepairCommand.IOS_SCHEMA
+
+    def _stores(self, tmp_path, reference_text="hello"):
+        """A target holding an original and its re-keyed copy, the merge
+        source that carried both, and an iPhone store tying them together."""
+        target = tmp_path / "target.db"
+        with contextlib.closing(sqlite3.connect(str(target))) as con:
+            con.executescript(MSGSTORE_SCHEMA)
+            con.execute(
+                "INSERT INTO jid (_id, user, server, raw_string) "
+                "VALUES (1, '1234-5678', 'g.us', '1234-5678@g.us')")
+            con.execute(
+                "INSERT INTO jid (_id, user, server, raw_string) "
+                "VALUES (2, '111', 'lid', '111@lid')")
+            con.execute("INSERT INTO chat (_id, jid_row_id, last_message_row_id) "
+                        "VALUES (1, 1, 1)")
+            con.executemany(
+                "INSERT INTO message (_id, chat_row_id, from_me, key_id, "
+                "sender_jid_row_id, timestamp, message_type, text_data) "
+                "VALUES (?, 1, 0, ?, ?, ?, 0, 'hello')",
+                [(1, "ORIG-1", 2, self.T_MS), (2, "RK-2", None, self.T_MS)])
+            con.commit()
+        source = tmp_path / "source.db"
+        source.write_bytes(target.read_bytes())
+        reference = tmp_path / "ChatStorage.sqlite"
+        with contextlib.closing(sqlite3.connect(str(reference))) as con:
+            con.executescript(self.IOS_SCHEMA)
+            con.execute("INSERT INTO ZWACHATSESSION VALUES (1, '1234-5678@g.us')")
+            con.execute("INSERT INTO ZWAGROUPMEMBER VALUES (1, '111@lid')")
+            con.execute(
+                "INSERT INTO ZWAMESSAGE VALUES (1, 1, 1, 0, 'ORIG-1', ?, ?)",
+                (self.APPLE + 0.4, reference_text))
+            con.commit()
+        return target, source, reference
+
+    def test_repair_drops_the_copy_and_verify_closes_with_its_manifest(
+            self, tmp_path, capsys):
+        target, source, reference = self._stores(tmp_path)
+        rc = wv.main(["repair", str(target),
+                      "--drop-rekeyed-duplicates-from", str(reference)])
+        out = capsys.readouterr().out
+        assert rc == 0  # a duplicate reference alone is a valid request
+        manifest = str(target) + ".removed-duplicates.json"
+        assert ("re-keyed duplicates removed: 1 of 1 suspected "
+                "(reference: ios)") in out
+        assert ("kept: text or instant differs 0, ambiguous 0, something "
+                "points at the copy 0") in out
+        assert "manifest: %s" % manifest in out
+        assert os.path.exists(manifest)
+        with contextlib.closing(sqlite3.connect(str(target))) as probe:
+            assert probe.execute(
+                "SELECT _id FROM message ORDER BY _id").fetchall() == [(1,)]
+
+        # the source still carries the copy's key: a bare proof must FAIL
+        assert wv.main(["verify", str(target), str(source)]) == 1
+        assert capsys.readouterr().out.startswith("FAIL:")
+
+        rc = wv.main(["verify", str(target), str(source),
+                      "--accept-removed", manifest])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert out.splitlines()[0] == (
+            "PASS: every non-orphan source message exists in the target, "
+            "except 1 removed as re-keyed duplicate(s) whose original it "
+            "holds (same chat, identical text, within 1 s)")
+
+    def test_a_taken_manifest_name_moves_to_the_next_version(
+            self, tmp_path, capsys):
+        target, _source, reference = self._stores(tmp_path)
+        first = str(target) + ".removed-duplicates.json"
+        with open(first, "w", encoding="utf-8") as handle:
+            handle.write("an earlier run")
+        # a failed run's set-aside file is not a manifest of this payload
+        retired = str(target) + ".removed-duplicates.rolled-back.json"
+        with open(retired, "w", encoding="utf-8") as handle:
+            handle.write("a rolled-back run")
+        assert wv.main(["repair", str(target),
+                        "--drop-rekeyed-duplicates-from", str(reference)]) == 0
+        second = str(target) + ".removed-duplicates_v2.json"
+        out = capsys.readouterr().out
+        assert "manifest: %s" % second in out
+        # the proof needs every manifest of this payload, not just the newest
+        assert "--accept-removed %s --accept-removed %s" % (first, second) in out
+        assert retired not in out
+        assert os.path.exists(second)
+        with open(first, encoding="utf-8") as handle:
+            assert handle.read() == "an earlier run"
+
+    def test_nothing_removed_writes_no_manifest(self, tmp_path, capsys):
+        target, _source, reference = self._stores(
+            tmp_path, reference_text="different")
+        assert wv.main(["repair", str(target),
+                        "--drop-rekeyed-duplicates-from", str(reference)]) == 0
+        out = capsys.readouterr().out
+        assert "re-keyed duplicates removed: 0 of 0 suspected" in out
+        assert "no manifest written: nothing was removed" in out
+        assert not os.path.exists(str(target) + ".removed-duplicates.json")
+
+    def test_a_reference_without_text_is_refused_before_any_repair(
+            self, tmp_path, capsys):
+        target, _source, _reference = self._stores(tmp_path)
+        textless = tmp_path / "textless.sqlite"
+        with contextlib.closing(sqlite3.connect(str(textless))) as con:
+            con.executescript(self.IOS_SCHEMA.replace(", ZTEXT VARCHAR", ""))
+        before = _sha256(target)
+        rc = wv.main(["repair", str(target), "--dedupe-jids",
+                      "--drop-rekeyed-duplicates-from", str(textless)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert ("cannot use %s as a duplicate reference" % textless
+                in captured.err)
+        assert "holds no message text" in captured.err
+        assert "nothing was changed" in captured.err
+        assert _sha256(target) == before
+
+    def test_a_removal_that_fails_after_the_repairs_says_they_were_applied(
+            self, tmp_path, capsys):
+        _target, _source, reference = self._stores(tmp_path)
+        noserver = tmp_path / "noserver.db"
+        with contextlib.closing(sqlite3.connect(str(noserver))) as con:
+            con.executescript(
+                "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);"
+                "CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER);"
+                "CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id "
+                "INTEGER, from_me INTEGER, key_id TEXT, sender_jid_row_id "
+                "INTEGER, status INTEGER, timestamp INTEGER, text_data TEXT);"
+                "CREATE TABLE message_media (message_row_id INTEGER PRIMARY KEY);"
+                "INSERT INTO message VALUES (1, 1, 0, 'K1', NULL, 1, 1, 't');")
+        rc = wv.main(["repair", str(noserver), "--normalise-inbound-status",
+                      "--drop-rekeyed-duplicates-from", str(reference)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert "applied: normalise_inbound_status" in captured.out
+        assert ("error: dropping re-keyed duplicates using %s failed"
+                % reference) in captured.err
+        assert "target lacks jid.server" in captured.err
+        assert "the repairs listed above WERE applied" in captured.err
+
+    def test_verify_refuses_a_damaged_manifest(self, tmp_path, capsys):
+        target, source, _reference = self._stores(tmp_path)
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json", encoding="utf-8")
+        rc = wv.main(["verify", str(target), str(source),
+                      "--accept-removed", str(bad)])
+        captured = capsys.readouterr()
+        assert rc == 2  # unusable input, never confused with a loss (1)
+        assert "cannot read removal manifest %s" % bad in captured.err
+        assert captured.out == ""
+
+    def test_verify_with_a_manifest_still_fails_on_another_loss(
+            self, tmp_path, capsys):
+        """One accounted-for removal never hides a genuine loss."""
+        target, source, reference = self._stores(tmp_path)
+        assert wv.main(["repair", str(target),
+                        "--drop-rekeyed-duplicates-from", str(reference)]) == 0
+        manifest = str(target) + ".removed-duplicates.json"
+        capsys.readouterr()
+        with contextlib.closing(sqlite3.connect(str(target))) as con:
+            con.execute("DELETE FROM message WHERE _id = 1")  # a real loss
+            con.commit()
+        rc = wv.main(["verify", str(target), str(source),
+                      "--accept-removed", manifest])
+        assert rc == 1
+        assert capsys.readouterr().out.startswith("FAIL:")
+
+    def test_verify_refuses_a_missing_manifest_with_exit_2(
+            self, tmp_path, capsys):
+        target, source, _reference = self._stores(tmp_path)
+        absent = tmp_path / "absent.json"
+        rc = wv.main(["verify", str(target), str(source),
+                      "--accept-removed", str(absent)])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "cannot read removal manifest %s" % absent in captured.err
+
+    def test_an_interrupt_during_the_removal_reports_what_was_applied(
+            self, tmp_path, capsys, monkeypatch):
+        """Ctrl-C after the named repairs: say they WERE applied, exit 130."""
+        target, _source, reference = self._stores(tmp_path)
+
+        def interrupted(self, reference_path, manifest_path=None):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(wv.Reconciler, "drop_rekeyed_duplicates",
+                            interrupted)
+        rc = wv.main(["repair", str(target), "--normalise-inbound-status",
+                      "--drop-rekeyed-duplicates-from", str(reference)])
+        captured = capsys.readouterr()
+        assert rc == 130
+        assert "applied: normalise_inbound_status" in captured.out
+        assert ("interrupted while dropping re-keyed duplicates; the repairs "
+                "listed above WERE applied") in captured.err
+
+    def test_a_failed_removal_names_the_manifest_it_set_aside(
+            self, tmp_path, capsys, monkeypatch):
+        """The undone removal's manifest is renamed, and the error says where."""
+        target, _source, reference = self._stores(tmp_path)
+        import Utility.reconciler as reconciler_module
+        real_write = reconciler_module.write_manifest
+
+        def write_then_fail(path, ref, removals):
+            real_write(path, ref, removals)
+            raise OSError("simulated: the disk filled up")
+
+        monkeypatch.setattr(reconciler_module, "write_manifest",
+                            write_then_fail)
+        rc = wv.main(["repair", str(target),
+                      "--drop-rekeyed-duplicates-from", str(reference)])
+        captured = capsys.readouterr()
+        retired = str(target) + ".removed-duplicates.rolled-back.json"
+        assert rc == 1
+        assert "simulated: the disk filled up" in captured.err
+        assert retired in captured.err
+        assert os.path.exists(retired)
+        assert not os.path.exists(str(target) + ".removed-duplicates.json")

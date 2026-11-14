@@ -29,10 +29,12 @@ modules behind one entry point::
         canonical archive.  Exits 1 when gaps exist (diff-like), 0 when the
         two stores cover each other.
 
-    wv.py verify <target> <source1> [...]
+    wv.py verify <target> <source1> [...] [--accept-removed MANIFEST ...]
         Zero-loss proof: every non-orphan ``(jid, key_id)`` of every source
         must exist in the target (set-based EXCEPT).  Exits 0 on pass, 1 on
-        loss.
+        loss, 2 if a removal manifest cannot be read.  A manifest from
+        ``repair --drop-rekeyed-duplicates-from`` accounts for an absent key
+        only under that repair's rule, re-checked against the files.
 
     wv.py view <file>
         Open the file in the viewer GUI.  ``.db`` / ``Reconciled-store.db``
@@ -64,7 +66,9 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import glob
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -89,6 +93,7 @@ from Utility.reconciler import (
     Reconciler,
     RepairOptions,
 )
+from Utility.removal_manifest import free_manifest_path, read_manifest
 
 __all__ = ["main"]
 
@@ -380,27 +385,44 @@ def cmd_gaps(args) -> int:
 
 
 def cmd_verify(args) -> int:
+    accepted = []
+    for manifest in args.accept_removed:
+        try:
+            accepted.extend(read_manifest(manifest))
+        except (OSError, ValueError) as exc:
+            # Unusable input, never confused with a loss (exit 1).
+            print(
+                f"error: cannot read removal manifest {manifest}: {exc}",
+                file=sys.stderr,
+            )
+            return _EXIT_USAGE
     reconciler = _open_target(args.target)
     try:
-        ok = reconciler.verify_zero_loss(list(args.sources))
+        result = reconciler.verify_zero_loss_detail(list(args.sources), accepted)
         surplus = reconciler.count_duplicate_pairs()
     finally:
         reconciler.close()
 
-    if ok:
-        print("PASS: every non-orphan source message exists in the target")
-        # verify_zero_loss answers "was anything LOST", which is a different
-        # question from "was anything DUPLICATED" -- it is a subset test and
-        # stays True on a target holding surplus copies. Printing the
-        # surplus count here is what stops a PASS from being read as a
-        # proof it never was.
+    if not result.ok:
+        print("FAIL: some non-orphan source messages are missing from the target")
+        return _EXIT_ERROR
+    if result.accepted:
         print(
-            "note: this proves nothing was LOST, never that nothing was "
-            f"DUPLICATED -- surplus (jid, key_id) rows in the target: {surplus}"
+            "PASS: every non-orphan source message exists in the target, "
+            f"except {result.accepted} removed as re-keyed duplicate(s) whose "
+            "original it holds (same chat, identical text, within 1 s)"
         )
-        return _EXIT_OK
-    print("FAIL: some non-orphan source messages are missing from the target")
-    return _EXIT_ERROR
+    else:
+        print("PASS: every non-orphan source message exists in the target")
+    # verify_zero_loss answers "was anything LOST", which is a different
+    # question from "was anything DUPLICATED" -- it is a subset test and stays
+    # True on a target holding surplus copies. Printing the surplus count here
+    # is what stops a PASS from being read as a proof it never was.
+    print(
+        "note: this proves nothing was LOST, never that nothing was "
+        f"DUPLICATED -- surplus (jid, key_id) rows in the target: {surplus}"
+    )
+    return _EXIT_OK
 
 
 def cmd_preflight(args) -> int:
@@ -440,54 +462,103 @@ def cmd_repair(args) -> int:
     """Apply the named repairs to a payload. Mutates the file."""
     flags = [f.name for f in fields(RepairOptions)]
     sender_reference = args.backfill_group_senders_from
+    dup_reference = args.drop_rekeyed_duplicates_from
     if args.all:
         options = RepairOptions.everything()
     else:
         chosen = {name: bool(getattr(args, name)) for name in flags}
-        if not any(chosen.values()) and not sender_reference:
+        if not any(chosen.values()) and not (sender_reference or dup_reference):
             print(
                 "error: name at least one repair (or --all); nothing was " "changed",
                 file=sys.stderr,
             )
             return _EXIT_USAGE
         options = RepairOptions(**chosen)
-    if sender_reference:
-        # Refuse an unusable reference BEFORE any repair touches the target.
+    # Refuse an unusable reference BEFORE any repair touches the target.
+    for reference, role, check in (
+        (sender_reference, "sender", Reconciler.sender_reference_kind),
+        (dup_reference, "duplicate", Reconciler.duplicate_reference_kind),
+    ):
+        if not reference:
+            continue
         try:
-            Reconciler.sender_reference_kind(sender_reference)
+            check(reference)
         except (ValueError, sqlite3.Error) as exc:
             print(
-                f"error: cannot use {sender_reference} as a sender reference: "
+                f"error: cannot use {reference} as a {role} reference: "
                 f"{exc}; nothing was changed",
                 file=sys.stderr,
             )
             return _EXIT_ERROR
+    manifest = free_manifest_path(args.target) if dup_reference else None
 
     reconciler = _open_target(args.target, bootstrap=False)
-    senders = sender_error = close_error = None
+    senders = dups = interrupted = None
+    errors = []
     try:
         report = reconciler.repair(options)
-        if sender_reference:
-            try:
-                senders = reconciler.backfill_group_senders(sender_reference)
-            except (ValueError, sqlite3.Error) as exc:
-                sender_error = exc  # the repairs above are already committed
+        # The repairs above are already committed when a later step fails or
+        # is interrupted, so every outcome is reported after them.
+        step = None
+        try:
+            if sender_reference:
+                step = "backfilling group senders"
+                senders = _attempt(
+                    errors,
+                    f"backfilling group senders from {sender_reference}",
+                    reconciler.backfill_group_senders,
+                    sender_reference,
+                )
+            if dup_reference:
+                step = "dropping re-keyed duplicates"
+                dups = _attempt(
+                    errors,
+                    f"dropping re-keyed duplicates using {dup_reference}",
+                    reconciler.drop_rekeyed_duplicates,
+                    dup_reference,
+                    manifest_path=manifest,
+                )
+        except KeyboardInterrupt:
+            interrupted = step  # that step rolled itself back
     finally:
         try:
             reconciler.close()
         except sqlite3.Error as exc:
-            close_error = exc  # reported AFTER the repair report, not instead
+            errors.append(str(exc))  # reported AFTER the report, not instead
 
     _print_repair_report(report, senders)
-    if sender_error is not None:
+    if dups is not None:
+        _print_duplicate_report(dups, manifest, args.target)
+    for message in errors:
+        print(f"error: {message}", file=sys.stderr)
+    if interrupted:
         print(
-            f"error: backfilling group senders from {sender_reference} failed: "
-            f"{sender_error}; the repairs listed above WERE applied",
+            f"interrupted while {interrupted}; the repairs listed above WERE "
+            "applied",
             file=sys.stderr,
         )
-    if close_error is not None:
-        print(f"error: {close_error}", file=sys.stderr)
-    return _EXIT_ERROR if sender_error or close_error else _EXIT_OK
+        return _EXIT_INTERRUPTED
+    return _EXIT_ERROR if errors else _EXIT_OK
+
+
+def _attempt(errors, label, call, *args, **kwargs):
+    """Run one step that follows the committed repairs.
+
+    A failure is recorded as a named error line -- with any note the step
+    attached, such as where a rolled-back manifest went -- instead of
+    escaping, so the report of what WAS applied still prints.
+
+    Returns:
+        The step's report, or ``None`` when it failed.
+    """
+    try:
+        return call(*args, **kwargs)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        notes = "".join("; " + note for note in getattr(exc, "__notes__", ()))
+        errors.append(
+            f"{label} failed: {exc}{notes}; the repairs listed above WERE applied"
+        )
+        return None
 
 
 def _print_repair_report(report, senders) -> None:
@@ -553,6 +624,51 @@ def _print_repair_report(report, senders) -> None:
             f"  look like re-keyed duplicates of a message already in this "
             f"store: {senders.duplicate_suspected}"
         )
+
+
+def _print_duplicate_report(dups, manifest, target) -> None:
+    """Print what ``--drop-rekeyed-duplicates-from`` removed and kept.
+
+    Args:
+        dups: The :class:`Utility.reconciler.RekeyedDuplicateReport`.
+        manifest: Where the removals were recorded (written only when
+            something was removed).
+        target: The payload, whose earlier manifests the proof also needs.
+    """
+    print(
+        f"re-keyed duplicates removed: {dups.removed} of {dups.suspected} "
+        f"suspected (reference: {dups.reference_kind})"
+    )
+    print(
+        f"  kept: text or instant differs {dups.kept_differs}, ambiguous "
+        f"{dups.kept_ambiguous}, something points at the copy "
+        f"{dups.kept_referenced}"
+    )
+    if dups.removed:
+        flags = " ".join(f"--accept-removed {path}" for path in _manifests_of(target))
+        print(f"  manifest: {manifest}")
+        print(
+            "  the zero-loss proof now needs every manifest of this payload: "
+            f"wv.py verify {target} <sources...> {flags}"
+        )
+    else:
+        print("  no manifest written: nothing was removed")
+
+
+def _manifests_of(target):
+    """Every removal manifest beside ``target``, oldest first.
+
+    A payload repaired twice has one manifest per run, and the zero-loss
+    proof needs all of them; ``*.rolled-back.json`` files are not manifests.
+    """
+    base = os.fspath(target) + ".removed-duplicates"
+    shape = re.compile(re.escape(base) + r"(?:_v(\d+))?\.json")
+    found = []
+    for path in glob.glob(glob.escape(base) + "*.json"):
+        match = shape.fullmatch(path)
+        if match:
+            found.append((int(match.group(1) or 1), path))
+    return [path for _version, path in sorted(found)]
 
 
 def cmd_verify_seal(args) -> int:
@@ -695,6 +811,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="source",
         help="source DB(s) that must be fully contained",
     )
+    p_ver.add_argument(
+        "--accept-removed",
+        dest="accept_removed",
+        metavar="MANIFEST",
+        action="append",
+        default=[],
+        help="a manifest written by repair --drop-rekeyed-duplicates-from "
+        "(repeatable). A removed copy's key counts as accounted for only while "
+        "its original is still in the same chat with identical text, within 1 s",
+    )
     p_ver.set_defaults(func=cmd_verify)
 
     p_pre = sub.add_parser(
@@ -728,6 +854,21 @@ def build_parser() -> argparse.ArgumentParser:
         "a store that still holds it: the source phone's msgstore or an "
         "iPhone ChatStorage.sqlite (opened read-only). Runs after the named "
         "repairs; never overwrites a sender, never invents a jid",
+    )
+    p_rep.add_argument(
+        "--drop-rekeyed-duplicates-from",
+        dest="drop_rekeyed_duplicates_from",
+        metavar="REFERENCE",
+        default=None,
+        help="delete re-keyed copies of messages this store also holds under "
+        "their original id, as tied to that original by REFERENCE -- which "
+        "must be the store the copies were converted from (an iPhone "
+        "ChatStorage.sqlite or the source phone's msgstore, holding message "
+        "text; opened read-only). Copy and original must agree in text and in "
+        "instant to the millisecond; a copy that a message_row_id-shaped "
+        "column or message_quoted.key_id points at is kept. Runs last, and "
+        "records the removals in a manifest beside the target before "
+        "committing them -- wv.py verify needs it",
     )
     p_rep.set_defaults(func=cmd_repair)
 

@@ -864,6 +864,15 @@ Listed so the next person starts ahead, not so anyone thinks a fix exists.
   an author on a duplicate. Neither the zero-loss proof nor the duplicate-pair
   check could see it: both compare key_ids, and the copies' key_ids differ.
 
+  *By kind* (iPhone type → v5 original; measured read-only 2026-11-14): 1,342
+  texts → texts, 200 link messages → texts and 61 documents → documents, all
+  with identical text and an attributed original (the 61 originals even hold
+  the file) — **1,603 plain duplicates**. The other **106** are iPhone *group
+  events* (`ZMESSAGETYPE` 6, 10, 14) whose v5 original is a bare type-7
+  system stub with no row in any of the 34 `message_system*` tables: there the
+  re-keyed "text" is the only copy of the event's text, shown as an ordinary
+  message from nobody, and neither copy represents the event correctly.
+
   On a copy of v5 with the iPhone store as reference the final code fills
   **1,067** (1,066 system messages by key, 1 text by content), leaves 3 NULL
   (their sender has no jid row in v5) and reports the **1,709 as suspected

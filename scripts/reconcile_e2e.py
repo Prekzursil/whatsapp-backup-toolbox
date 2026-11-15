@@ -18,7 +18,7 @@ that can be checked and each able to fail:
 4. ``gaps``    -- ``gap_report`` is run and written out as ``gap-report.json``
                   plus a human-readable ``gap-report.md``.
 5. ``truth``   -- GROUND TRUTH: a named chat (default: the one whose subject
-                  contains ``vama``) is known to be short on the phone relative
+                  contains ``quillwort``) is known to be short on the phone relative
                   to the archive.  The engine's per-chat numbers are
                   cross-checked against an *independently computed* SQL
                   ``EXCEPT`` over the same two databases.  A zero divergence,
@@ -116,10 +116,10 @@ ARCHIVE_ROOT = os.environ.get("WMV_ARCHIVE_ROOT", "whatsapp-reunion")
 DEFAULT_ARCHIVE = ARCHIVE_ROOT + "/99-final-bundle/msgstore-v4-complete.db"
 DEFAULT_PHONE = ARCHIVE_ROOT + "/20-honor-live-pull/honor-live-msgstore.db"
 DEFAULT_OUT_DIR = ARCHIVE_ROOT + "/25-e2e-verify"
-DEFAULT_GROUND_TRUTH_EXPORT = ARCHIVE_ROOT + "/21-vama-gruP-gap-export"
+DEFAULT_GROUND_TRUTH_EXPORT = ARCHIVE_ROOT + "/21-quillwort-gruP-gap-export"
 #: Case-insensitive substring matched against ``chat.subject`` to find the
 #: ground-truth chat (the group known to be short on the phone).
-DEFAULT_GROUND_TRUTH_NEEDLE = "vama"
+DEFAULT_GROUND_TRUTH_NEEDLE = "quillwort"
 DEFAULT_STORE_NAME = "e2e-working-store.db"
 DEFAULT_SYNTHETIC_NAME = "synthetic-future-phone-pull.db"
 

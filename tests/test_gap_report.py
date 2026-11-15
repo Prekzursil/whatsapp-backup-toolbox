@@ -155,13 +155,13 @@ def test_format_gap_row_is_display_ready():
     row = gr.format_gap_row(
         FakeGap(
             jid="100@g.us",
-            name="vama grup",
+            name="quillwort grup",
             only_on_phone=0,
             only_in_archive=305,
             cause="key_id coverage differs",
         )
     )
-    assert row["name"] == "vama grup"
+    assert row["name"] == "quillwort grup"
     assert row["jid"] == "100@g.us"
     assert row["only_in_archive"] == 305
     assert row["total"] == 305
@@ -291,7 +291,7 @@ def test_require_store_accepts_a_real_store(tmp_path):
 def two_stores(tmp_path):
     """An archive and a phone store with a known, asymmetric gap.
 
-    * ``vama grup`` (group): 3 messages in the archive, 1 on the phone
+    * ``quillwort grup`` (group): 3 messages in the archive, 1 on the phone
       -> 2 only in the archive (the shape of the real campaign gap).
     * ``direct`` (1-to-1): 1 message on the phone that the archive lacks.
     * ``shared`` : identical on both sides -> must not be reported at all.
@@ -299,7 +299,7 @@ def two_stores(tmp_path):
     archive = make_store(
         tmp_path / "Reconciled-store.db",
         chats=(
-            (1, 1, "100@g.us", "vama grup"),
+            (1, 1, "100@g.us", "quillwort grup"),
             (2, 2, "400000002@s.whatsapp.net", None),
             (3, 3, "400000003@s.whatsapp.net", None),
         ),
@@ -313,7 +313,7 @@ def two_stores(tmp_path):
     phone = make_store(
         tmp_path / "phone-msgstore.db",
         chats=(
-            (1, 1, "100@g.us", "vama grup"),
+            (1, 1, "100@g.us", "quillwort grup"),
             (2, 2, "400000002@s.whatsapp.net", None),
             (3, 3, "400000003@s.whatsapp.net", None),
         ),
@@ -431,9 +431,9 @@ def test_load_gap_report_end_to_end(two_stores):
     assert report.summary.only_in_archive == 2
     assert report.summary.only_on_phone == 1
     # Worst gap first, and it is the group chat.
-    assert report.rows[0]["name"] == "vama grup"
+    assert report.rows[0]["name"] == "quillwort grup"
     assert report.rows[0]["direction"] == gr.ONLY_ARCHIVE
-    assert "vama grup" in gr.gap_report_text(report)
+    assert "quillwort grup" in gr.gap_report_text(report)
 
 
 def test_load_gap_report_on_identical_stores_is_empty(tmp_path):

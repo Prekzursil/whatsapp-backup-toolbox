@@ -28,7 +28,7 @@ CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTE
                       key_id TEXT, timestamp INTEGER, text_data TEXT);
 CREATE TABLE message_media (message_row_id INTEGER PRIMARY KEY, file_path TEXT);
 INSERT INTO jid VALUES (1, '100', 'g.us', 0, 0, '100@g.us', 0);
-INSERT INTO chat VALUES (1, 1, 'vama grup', 1000, 1);
+INSERT INTO chat VALUES (1, 1, 'quillwort grup', 1000, 1);
 """
 
 
@@ -84,10 +84,10 @@ def test_load_stores_a_report_and_exposes_it(stores):
     assert model.report is report
     assert len(model.rows) == 1
     row = model.rows[0]
-    assert row["name"] == "vama grup"
+    assert row["name"] == "quillwort grup"
     assert row["only_in_archive"] == 2
     assert "2 message(s) only in the archive" in model.headline()
-    assert "vama grup" in model.as_text()
+    assert "quillwort grup" in model.as_text()
     assert archive in model.as_text()
 
 

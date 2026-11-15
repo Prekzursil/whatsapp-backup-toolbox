@@ -1,14 +1,18 @@
 name: CI
 
-# Gates for the coverage-GATED app surface only:
-#   Utility/reconciler.py  Utility/acquisition.py  Utility/decryptor.py
-#   Utility/Utils.py       Utility/observer.py     wv.py
+# What the gates cover. The coverage-gated files are declared in
+# .coverage-thresholds.json `scope.gated` (the SSOT) and are deliberately not
+# copied here, so this file holds no copy of that list to keep in step.
+# coverage-gate measures what pyproject.toml [tool.coverage.run] selects
+# (`source = ["."]` minus its `omit` list). ruff, black, bandit and the
+# escape-hatch greps name their paths in the step itself, so what they check
+# is readable at a glance. secret-scan reads the full history of the ref under
+# test, with .gitleaks.toml and .gitleaksignore.
 #
 # The legacy upstream Kivy GUI (main.py, View/, Controller/, Model/, dbs/,
-# decryption/, libs/) is deliberately NOT linted, NOT scanned and NOT
-# coverage-gated here. It is inherited code tracked separately. The scope of
-# every gate below is written out in the step itself rather than hidden in a
-# config `exclude` list, so what is and is not checked is readable at a glance.
+# decryption/, libs/) is deliberately NOT lint-gated, NOT bandit-scanned and
+# NOT coverage-gated here; one report-only ruff step prints its lint debt. It
+# is inherited code tracked separately.
 #
 # DESIGN RULE FOR THIS FILE: every gate must be able to FAIL.
 # There is no `continue-on-error: true` and no `|| true` anywhere in it. A gate
@@ -41,10 +45,13 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Chosen on purpose, not by default. pycryptodomex==3.19.1 (the version
-  # requirements.txt ships, and therefore the one the decrypt path must be
-  # tested against) publishes cp312 wheels but none for 3.13/3.14, so a newer
-  # interpreter would silently swap the crypto version or force a source build.
+  # 3.12 is the interpreter .coverage-thresholds.json declares for the coverage
+  # gate (enforcement.ci.pythonVersion); keep the two in step. It is not forced
+  # by pycryptodomex==3.19.1 (the version requirements.txt ships, and therefore
+  # the one the decrypt path must be tested against): that release ships its
+  # CPython 3 wheels as cp35-abi3, so on Windows x64 and on Linux x86_64 the
+  # same wheel is installable on CPython 3.12, 3.13 and 3.14 (standard builds,
+  # not free-threaded; PyPI's file list, read 15.11.2026).
   PYTHON_VERSION: "3.12"
 
 jobs:
@@ -548,8 +555,9 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # .gitignore currently ignores '*.spec', so WhatsAppArchiveViewer.spec is
-      # NOT tracked. Fail here with a usable message rather than letting
+      # WhatsAppArchiveViewer.spec is tracked: .gitignore ignores '*.spec' but
+      # re-includes this one file ('!WhatsAppArchiveViewer.spec'). If it ever
+      # goes missing, fail here with a usable message rather than letting
       # PyInstaller die on a missing file.
       - name: Assert the PyInstaller spec is committed
         shell: bash

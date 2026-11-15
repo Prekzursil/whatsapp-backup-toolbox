@@ -98,12 +98,13 @@ include = '\.pyi?$'
 # .coveragerc and no [coverage:*] block in setup.cfg/tox.ini, so there is a
 # single place to change and nothing can silently win a precedence fight.
 #
-# The coverage-GATED app surface is exactly:
-#     Utility/reconciler.py  Utility/acquisition.py  Utility/decryptor.py
-#     Utility/Utils.py       Utility/observer.py     wv.py
+# The coverage-GATED files are declared in .coverage-thresholds.json
+# `scope.gated` (the SSOT) and are deliberately not copied here, so this file
+# holds no copy of that list to keep in step.
 #
-# It is expressed as `source = ["."]` plus the `omit` subtraction below, NOT as
-# a list of the six files. That is deliberate and was measured, not guessed:
+# Here the gate is expressed as `source = ["."]` plus the `omit` subtraction
+# below, NOT as a list of the gated files. That is deliberate and was measured,
+# not guessed:
 #
 #   * `source` must name a DIRECTORY (or an importable package) for coverage to
 #     walk the tree and report a gated module that no test imported -- at 0%,
@@ -148,7 +149,7 @@ omit = [
     # purpose. Until this entry existed, scripts/ escaped the gate only
     # ACCIDENTALLY -- coverage's source walk skips a directory with no
     # __init__.py, so `source = ["."]` silently dropped it rather than
-    # reporting it at 0%. That made the "fails SAFE" claim below false for
+    # reporting it at 0%. That made the "fails SAFE" claim above false for
     # exactly this shape: adding scripts/__init__.py would have dragged a
     # ~660-statement, 0%-covered file into a fail_under=100 gate and turned CI
     # red repo-wide with no code change. The exclusion is now intentional and

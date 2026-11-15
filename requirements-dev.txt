@@ -1,8 +1,8 @@
 # Dev / CI toolchain for the coverage-gated app surface.
 #
-# Gated surface (see .coverage-thresholds.json, which is the SSOT):
-#   Utility/reconciler.py  Utility/acquisition.py  Utility/decryptor.py
-#   Utility/Utils.py       Utility/observer.py     wv.py
+# The gated files are declared in .coverage-thresholds.json `scope.gated` (the
+# SSOT) and are deliberately not copied here, so this file holds no copy of
+# that list to keep in step.
 #
 # This file deliberately does NOT "-r requirements.txt".
 # The legacy Kivy GUI stack (Kivy / kivymd==1.2.0 / pygame / Pillow) is out of
@@ -15,9 +15,8 @@
 # Version is kept identical to the pin in requirements.txt on purpose: this is
 # a decryption tool, so the gate must exercise the crypto version that ships.
 #
-# Utility/Utils.py also imports `emoji` at module scope, but the gated test
-# suite installs a minimal stand-in when the real package is absent
-# (tests/test_utility_legacy.py), so `emoji` is intentionally NOT listed here.
+# Utility/Utils.py also imports `emoji` at module scope; `emoji` is pinned
+# further down in this file, with its reason.
 pycryptodomex==3.19.1
 
 # tests/test_archive_session.py exercises the REAL vendored crypt12/14

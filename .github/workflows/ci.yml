@@ -9,6 +9,11 @@ name: CI
 # is readable at a glance. secret-scan reads the full history of the ref under
 # test, with .gitleaks.toml and .gitleaksignore.
 #
+# ci-ok, the last job, is the one aggregate check a ruleset can require: it
+# passes only when every pull-request-time gate it needs has passed. build-exe
+# on pull requests is a new gate in shadow, outside ci-ok for now. The comments
+# on those two jobs give the rule (plan v13 section 2, T1-3).
+#
 # The legacy upstream Kivy GUI (main.py, View/, Controller/, Model/, dbs/,
 # decryption/, libs/) is deliberately NOT lint-gated, NOT bandit-scanned and
 # NOT coverage-gated here; one report-only ruff step prints its lint debt. It
@@ -538,8 +543,17 @@ jobs:
 
   # ---------------------------------------------------------------------------
   build-exe:
-    name: build Windows exe (tags only)
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: build Windows exe (v* tags; pull requests as a shadow gate)
+    # v* tags: the release build, as before. Pull requests: a NEW gate in
+    # shadow (plan v13 section 2, T1-3), added by WU-0.3c. A new trigger of an
+    # existing job counts as a new gate, so on pull requests this job runs and
+    # reports but is NOT in ci-ok's needs, and no merge waits for it. It joins
+    # ci-ok's needs only after the smoke that WU-0.3d adds to it has been seen
+    # red once (on a throwaway PR, closed unmerged) and has then reported on 3
+    # consecutive PRs; the full GUI smoke arrives in WU-3.6. Until WU-0.3d the
+    # pull-request run shows that the exe builds; it does not start the exe.
+    # Branch pushes skip this job (neither a v* tag nor a pull request).
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request'
     needs: [lint, security, no-coverage-escape-hatches, coverage-gate]
     runs-on: windows-latest
     # Stated, not measured (this job has never run): ~15 min for an uncached
@@ -556,17 +570,22 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       # WhatsAppArchiveViewer.spec is tracked: .gitignore ignores '*.spec' but
-      # re-includes this one file ('!WhatsAppArchiveViewer.spec'). If it ever
-      # goes missing, fail here with a usable message rather than letting
+      # re-includes this one file ('!WhatsAppArchiveViewer.spec'). The check
+      # asks git, so the spec must be committed in the commit under test, not
+      # merely present on disk, and it must also be checked out for the build.
+      # If either is false, fail here with a usable message rather than letting
       # PyInstaller die on a missing file.
       - name: Assert the PyInstaller spec is committed
         shell: bash
         run: |
-          if [ ! -f WhatsAppArchiveViewer.spec ]; then
-            echo "::error::WhatsAppArchiveViewer.spec is not in the repository, so this release cannot be reproduced. .gitignore ignores '*.spec'; add an exception (a '!WhatsAppArchiveViewer.spec' line) and commit the spec."
+          set -euo pipefail
+          committed="$(git ls-files -- '*.spec')"
+          echo "committed .spec files: ${committed:-none}"
+          if ! grep -qxF 'WhatsAppArchiveViewer.spec' <<< "$committed" || [ ! -f WhatsAppArchiveViewer.spec ]; then
+            echo "::error::WhatsAppArchiveViewer.spec is not committed (or not checked out), so this build cannot be reproduced. .gitignore ignores '*.spec'; keep its exception (a '!WhatsAppArchiveViewer.spec' line) and commit the spec."
             exit 1
           fi
-          echo "spec present"
+          echo "spec committed and checked out"
 
       # The exe bundles the full Kivy GUI (the spec's entry point is main.py),
       # so unlike every gate above this job DOES need requirements.txt.
@@ -587,8 +606,108 @@ jobs:
           test -f "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
           ls -l "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # The release artifact, on v* tags only. A pull-request run is a build
+      # check and uploads nothing: there `github.ref_name` is `<number>/merge`,
+      # and upload-artifact refuses an artifact name that contains a '/'.
+      - name: Upload the exe (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: WhatsAppArchiveViewer-${{ github.ref_name }}
           path: dist/WhatsAppArchiveViewer/
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  ci-ok:
+    name: ci-ok
+    # The one aggregate check (plan v13 section 2, T1-3). The ruleset that
+    # Phase 7 puts on main requires this check, so it must never be green by
+    # accident:
+    #   * `if: always()`: it runs even when a needed job failed or was
+    #     cancelled. A plain dependent job is skipped then, and GitHub reports
+    #     a skipped job as "Success", which a required check would let through.
+    #   * `needs:` lists exactly the pull-request-time jobs of this workflow
+    #     that existed before WU-0.3c: lint, security,
+    #     no-coverage-escape-hatches, coverage-gate and secret-scan. A NEW
+    #     gate (a new job, or a new trigger of an existing job) starts in
+    #     shadow, outside these needs: it runs and reports, and it joins them
+    #     only after it has been seen red once (on a throwaway PR, closed
+    #     unmerged) and has then reported on 3 consecutive PRs (T1-3). The
+    #     shadow gate today is build-exe on pull requests; it joins once the
+    #     smoke that WU-0.3d adds to it has passed that bar.
+    #   * Scheduled and release jobs (scheduled.yml, release.yml) never feed
+    #     it (O-13); `needs:` cannot name a job of another workflow.
+    #   * The step checks each needed job's result by name: `success` passes;
+    #     `skipped` passes only for a job listed in SKIP_ALLOWED for this
+    #     event; failure, cancelled or anything else fails, and so does an
+    #     empty or unreadable set of results. tests/test_ci_aggregate.py runs
+    #     this step's Python on synthetic results in both states.
+    if: always()
+    needs: [lint, security, no-coverage-escape-hatches, coverage-gate, secret-scan]
+    runs-on: ubuntu-latest
+    # Expected well under 1 min: no checkout, no install, one short script on
+    # the runner's own python3.
+    timeout-minutes: 5
+    # It checks out nothing and calls no API, so its token gets no scope.
+    permissions: {}
+    steps:
+      - name: Check the result of every needed job
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          # Space-separated job:event pairs, each a needed job that may be
+          # `skipped` on that event because its own `if:` excludes the event.
+          # Empty: every needed job runs on every event of this workflow.
+          SKIP_ALLOWED: ""
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          try:
+              needs = json.loads(os.environ.get("NEEDS_JSON", ""))
+          except ValueError:
+              needs = None
+          if not isinstance(needs, dict) or not needs:
+              print(
+                  "::error::ci-ok: no needed-job results arrived (NEEDS_JSON is"
+                  " unset, empty or not a JSON object), and a check that"
+                  " checked nothing is never green"
+              )
+              sys.exit(1)
+
+          problems = []
+          allowed = set()
+          for entry in os.environ.get("SKIP_ALLOWED", "").split():
+              match = re.fullmatch(r"([A-Za-z_][\w-]*):([a-z_]+)", entry)
+              if match is None:
+                  problems.append("SKIP_ALLOWED entry %r is not job:event" % entry)
+              elif match.group(1) not in needs:
+                  problems.append(
+                      "SKIP_ALLOWED names %s, which ci-ok does not need" % match.group(1)
+                  )
+              elif match.group(2) == event:
+                  allowed.add(match.group(1))
+
+          for job in sorted(needs):
+              record = needs[job]
+              result = record.get("result") if isinstance(record, dict) else None
+              if result == "success":
+                  verdict = "ok"
+              elif result == "skipped" and job in allowed:
+                  verdict = "ok (its own condition excludes %s events)" % event
+              else:
+                  verdict = "NOT OK"
+                  problems.append("%s did not succeed (result: %s)" % (job, result))
+              print("%-28s %-10s %s" % (job, result, verdict))
+
+          for problem in problems:
+              print("::error::ci-ok: " + problem)
+          if problems:
+              sys.exit(1)
+          print("ci-ok: all %d needed jobs passed" % len(needs))
+          PY

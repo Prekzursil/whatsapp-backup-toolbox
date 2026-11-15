@@ -1,0 +1,12 @@
+# .gitleaksignore -- reviewed gitleaks fingerprints, one per line, in the form
+#   <commit>:<file>:<rule-id>:<line>
+# Never a secret value. Never a fingerprint from refs/claude-checkpoints/
+# (local-only refs that are never pushed and that the pre-push gate refuses,
+# O-4): ignoring one of those would allowlist a real key. Every entry names
+# the owner decision that accepted it.
+#
+# T1-1 (owner, 14.11.2026): commit b3cc4d2 is already public on main and stays
+# (no rewrite, no force-push). Its one finding over the branch history is a
+# phone-number-shaped value in a narrative line of the program chronicle,
+# accepted as a known risk on 06.11.2026 and re-confirmed under T1-1.
+b3cc4d254d31305abf1a0a0d24a389216e441138:docs/program/campaign-2026-chronicle.md:ro-mobile-number:28

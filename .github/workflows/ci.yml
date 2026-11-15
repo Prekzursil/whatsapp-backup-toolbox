@@ -16,6 +16,16 @@ name: CI
 # masked a real finding is the exact failure this repo is being hardened
 # against. If a gate must become non-blocking, delete it or say so out loud in
 # the PR; do not neuter it quietly in YAML.
+#
+# SECURITY FLOOR (WU-0.3a; `zizmor --offline` reports 0 findings on this file):
+#   * every `uses:` is pinned to a full commit SHA, with its release tag in a
+#     trailing comment;
+#   * every checkout sets `persist-credentials: false`; no job pushes;
+#   * no dependency cache: this workflow also runs for `v*` tags, whose
+#     build-exe job ships the release exe, and a cache written by a branch run
+#     could poison that build;
+#   * the token is read-only (`permissions` below) and every job has a
+#     `timeout-minutes` sized from its expected run time with headroom.
 
 on:
   push:
@@ -42,14 +52,17 @@ jobs:
   lint:
     name: lint (ruff + black)
     runs-on: ubuntu-latest
+    # Expected ~2 min: an uncached install of requirements-dev.txt (10
+    # packages) plus ruff (0.4 s) and black (3.3 s), both measured locally.
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
 
       - name: Install dev toolchain
         run: |
@@ -80,14 +93,17 @@ jobs:
   security:
     name: security (bandit)
     runs-on: ubuntu-latest
+    # Expected ~2 min: the same uncached install plus bandit (1.8 s measured
+    # locally).
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
 
       - name: Install dev toolchain
         run: |
@@ -127,8 +143,12 @@ jobs:
   no-coverage-escape-hatches:
     name: no coverage escape hatches
     runs-on: ubuntu-latest
+    # Expected < 1 min: a checkout and a handful of greps.
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # Coverage proves a line RAN, never that the result is CORRECT -- so the
       # one thing the number must at least be is HONEST. This job exists
@@ -217,6 +237,10 @@ jobs:
   coverage-gate:
     name: coverage gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Measured locally: the enforcement command ran 1140 tests in 109 s (120 s
+    # wall) on Windows 11. Expected 5-8 min on a hosted runner including the
+    # uncached install; 30 min leaves about 4x headroom for the slower leg.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -228,13 +252,13 @@ jobs:
         # leg from the matrix.
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
 
       - name: Install test toolchain
         run: |
@@ -307,7 +331,7 @@ jobs:
 
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-${{ matrix.os }}
           path: coverage.xml
@@ -317,42 +341,193 @@ jobs:
   secret-scan:
     name: secret scan (gitleaks)
     runs-on: ubuntu-latest
+    # Expected ~1 min: an 8.2 MB download, the negative control and the
+    # probes (about 1 s each locally) and the full-history scan (65 commits
+    # in 2-5 s locally).
+    timeout-minutes: 10
+    env:
+      # Pinned gitleaks release and the sha256 of its linux_x64 asset (the
+      # value the release's own checksums file lists; the install step checks
+      # it against that file AND against the downloaded bytes). A version bump
+      # changes both values and the exact-value entry for this digest in
+      # .gitleaks.toml.
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Full history: this repo is a PUBLIC fork and a secret that was
           # committed and then removed is still a leak.
           fetch-depth: 0
+          persist-credentials: false
 
-      # Tolerant of .gitleaks.toml not existing yet (it is being added
-      # separately): gitleaks falls back to its built-in rules, so the scan
-      # still runs and still blocks. Tolerance is about the CONFIG being
-      # absent, never about findings being ignored.
-      - name: Check for a repo gitleaks config
-        id: cfg
+      - name: Install the pinned gitleaks binary (checksum-verified)
         shell: bash
         run: |
-          if [ -f .gitleaks.toml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-            echo "Using repo .gitleaks.toml"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::.gitleaks.toml not present yet; scanning with gitleaks' built-in default rules."
+          set -euo pipefail
+          dir="$RUNNER_TEMP/gitleaks-$GITLEAKS_VERSION"
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION"
+          mkdir -p "$dir"
+          curl -sSfL --retry 3 -o "$dir/$asset" "$url/$asset"
+          curl -sSfL --retry 3 -o "$dir/checksums.txt" "$url/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          listed="$(awk -v a="$asset" '$2 == a { print $1 }' "$dir/checksums.txt")"
+          if [ "$listed" != "$GITLEAKS_SHA256" ]; then
+            echo "::error::the release's checksums file lists '$listed' for $asset, not the pinned GITLEAKS_SHA256"
+            exit 1
           fi
+          (cd "$dir" && printf '%s  %s\n' "$GITLEAKS_SHA256" "$asset" | sha256sum -c -)
+          tar -xzf "$dir/$asset" -C "$dir" gitleaks
+          got="$("$dir/gitleaks" version)"
+          if [ "$got" != "$GITLEAKS_VERSION" ]; then
+            echo "::error::gitleaks reports version '$got', expected $GITLEAKS_VERSION"
+            exit 1
+          fi
+          echo "gitleaks $got installed; its asset matched the pinned sha256 and the release's checksums file"
+          echo "GITLEAKS_BIN=$dir/gitleaks" >> "$GITHUB_ENV"
 
-      # gitleaks-action is free for personal accounts and public repos; only
-      # GitHub *organizations* need GITLEAKS_LICENSE. If that ever changes,
-      # replace this step with the pinned binary:
-      #   curl -sSfL -o gl.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
-      #   tar -xzf gl.tar.gz gitleaks && ./gitleaks detect --source . --redact --no-banner
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # --redact so a finding never echoes the secret itself into a public
-          # Actions log, which would turn the detection into a second leak.
-          GITLEAKS_CONFIG: ${{ steps.cfg.outputs.present == 'true' && '.gitleaks.toml' || '' }}
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
-          GITLEAKS_ENABLE_SUMMARY: "true"
+      # Runtime negative control: a scan that silently checks nothing must not
+      # be green. A throwaway repository gets a random 64-hex value (made
+      # here, never a literal) in its first commit, deleted again by its
+      # second, so only a scan of the HISTORY can see it. The same binary,
+      # config and flags as the history scan below must report it, under this
+      # repository's own rule, at the commit that added it.
+      - name: Negative control (gitleaks must report a planted value)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctl="$RUNNER_TEMP/gitleaks-negative-control"
+          tmpl="$RUNNER_TEMP/gitleaks-control.tmpl"
+          report="$RUNNER_TEMP/gitleaks-control.txt"
+          rm -rf "$ctl" "$report"
+          mkdir -p "$ctl"
+          printf '%s\n' '{{ range . }}{{ .RuleID }}|{{ .File }}|{{ .Commit }}' '{{ end }}' > "$tmpl"
+          export GIT_AUTHOR_NAME=control GIT_AUTHOR_EMAIL=control@invalid
+          export GIT_COMMITTER_NAME=control GIT_COMMITTER_EMAIL=control@invalid
+          git -C "$ctl" init -q
+          openssl rand -hex 32 > "$ctl/planted.txt"
+          git -C "$ctl" add planted.txt
+          git -C "$ctl" commit -q -m "plant a synthetic value"
+          planted="$(git -C "$ctl" rev-parse HEAD)"
+          git -C "$ctl" rm -q planted.txt
+          git -C "$ctl" commit -q -m "delete it again"
+          if "$GITLEAKS_BIN" git "$ctl" --log-opts=HEAD --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+               --redact --no-banner --report-format template --report-template "$tmpl" --report-path "$report"; then
+            echo "::error::negative control: gitleaks reported nothing for a history that holds a planted 64-hex value"
+            exit 1
+          fi
+          if ! grep -qx "wa-e2e-key-or-hex-blob|planted.txt|$planted" "$report"; then
+            echo "::error::negative control: no wa-e2e-key-or-hex-blob finding for planted.txt at the commit that added it"
+            exit 1
+          fi
+          echo "negative control fired: wa-e2e-key-or-hex-blob on planted.txt at ${planted:0:12} (deleted again at HEAD)"
+
+      # Both states of the structural allowlists in .gitleaks.toml (plan v13
+      # 2a (c)), with random values made at run time, in a throwaway
+      # repository: a digest inside each named structure, in its named path,
+      # passes; a bare digest line in a lock file, a second digest beside a
+      # structure, the structure in another path, and a digest anywhere else
+      # must each be reported by this repository's own 64-hex rule.
+      - name: Structural-allowlist probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/gitleaks-structure-probes"
+          tmpl="$RUNNER_TEMP/gitleaks-probes.tmpl"
+          report="$RUNNER_TEMP/gitleaks-probes.txt"
+          rm -rf "$work" "$report"
+          mkdir -p "$work"
+          printf '%s\n' '{{ range . }}{{ .RuleID }}|{{ .File }}|{{ .StartLine }}' '{{ end }}' > "$tmpl"
+          cd "$work"
+          git init -q
+          h() { openssl rand -hex 32; }
+          mkdir -p tests/golden tests/other tests/fixtures/public/probe tests/fixtures/public/prose \
+            tests/fixtures/public/mixed docs
+          # PASS: a digest inside each structure, in its path
+          printf 'probe-pkg==1.0 \\\n    --hash=sha256:%s \\\n    --hash=sha256:%s\n' "$(h)" "$(h)" > requirements-probe.lock
+          printf '{\n  "name": "probe",\n  "sha256": "%s"\n}\n' "$(h)" > tests/golden/probe.json
+          printf '| file | bytes | sha256 |\n|---|---|---|\n| probe.bin | 16 | %s |\n| probe2.bin | 32 | %s |\n' \
+            "$(h)" "\`$(h)\`" > tests/fixtures/public/probe/SOURCE.md
+          # REPORT: a bare 64-hex line in a lock file, and 64-hex anywhere else
+          printf '%s\n' "$(h)" > requirements-bare.lock
+          printf '    --hash=sha256:%s %s\n' "$(h)" "$(h)" > requirements-mixed.lock
+          printf 'probe-pkg==1.0 --hash=sha256:%s\n' "$(h)" > requirements.txt
+          printf '{\n  "other": "%s"\n}\n' "$(h)" > tests/golden/other-key.json
+          printf '{"sha256": "%s", "note": "%s"}\n' "$(h)" "$(h)" > tests/golden/mixed.json
+          printf '{\n  "sha256": "%s"\n}\n' "$(h)" > tests/other/probe.json
+          printf 'Digest %s, quoted in prose.\n' "$(h)" > tests/fixtures/public/prose/SOURCE.md
+          printf '| probe.bin | see %s | %s |\n' "$(h)" "$(h)" > tests/fixtures/public/mixed/SOURCE.md
+          printf '| file | sha256 |\n|---|---|\n| probe.bin | %s |\n' "$(h)" > docs/SOURCE.md
+          printf '%s\n' "$(h)" > notes.txt
+          git add -A
+          GIT_AUTHOR_NAME=probe GIT_AUTHOR_EMAIL=probe@invalid GIT_COMMITTER_NAME=probe GIT_COMMITTER_EMAIL=probe@invalid \
+            git commit -q -m "structural allowlist probes"
+          if "$GITLEAKS_BIN" git . --log-opts=HEAD --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact --no-banner \
+               --report-format template --report-template "$tmpl" --report-path "$report"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          status=0
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::gitleaks exited $rc on the probe repository; expected 1 (the REPORT probes are findings)"
+            status=1
+          fi
+          check() {  # check <PASS|REPORT> <path>
+            n_all=$(awk -F'|' -v f="$2" '$2 == f' "$report" | wc -l)
+            n_hex=$(awk -F'|' -v f="$2" '$2 == f && $1 == "wa-e2e-key-or-hex-blob"' "$report" | wc -l)
+            if [ "$1" = PASS ] && [ "$n_all" -eq 0 ]; then ok=yes
+            elif [ "$1" = REPORT ] && [ "$n_hex" -ge 1 ]; then ok=yes
+            else ok=no; status=1; fi
+            printf '%-4s expect=%-6s findings=%s (wa-e2e-key-or-hex-blob=%s) %s\n' "$ok" "$1" "$n_all" "$n_hex" "$2"
+          }
+          check PASS requirements-probe.lock
+          check PASS tests/golden/probe.json
+          check PASS tests/fixtures/public/probe/SOURCE.md
+          check REPORT requirements-bare.lock
+          check REPORT requirements-mixed.lock
+          check REPORT requirements.txt
+          check REPORT tests/golden/other-key.json
+          check REPORT tests/golden/mixed.json
+          check REPORT tests/other/probe.json
+          check REPORT tests/fixtures/public/prose/SOURCE.md
+          check REPORT tests/fixtures/public/mixed/SOURCE.md
+          check REPORT docs/SOURCE.md
+          check REPORT notes.txt
+          if [ "$status" -ne 0 ]; then
+            echo "::error::a structural-allowlist probe did not behave as expected (see the table above)"
+          fi
+          exit "$status"
+
+      # The full history of the ref under test (for a pull request, its merge
+      # commit, so base and head), never a commit range. Every pushed branch
+      # and v* tag gets its own run (see `on:`), so each pushed ref is scanned
+      # in full and the verdict never depends on another branch. Local
+      # refs that are never pushed (refs/claude-checkpoints/) do not exist in
+      # this clone. .gitleaksignore holds the reviewed fingerprints (T1-1).
+      # --redact keeps values out of this public log; the report prints rule,
+      # file:line and commit only.
+      - name: gitleaks over the full history (pinned binary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
+            echo "::error::shallow clone: a full-history scan needs fetch-depth: 0"
+            exit 1
+          fi
+          tmpl="$RUNNER_TEMP/gitleaks-history.tmpl"
+          report="$RUNNER_TEMP/gitleaks-history.txt"
+          printf '%s\n' '{{ range . }}{{ .RuleID }} {{ .File }}:{{ .StartLine }} {{ .Commit }}' '{{ end }}' > "$tmpl"
+          echo "commits reachable from HEAD: $(git rev-list --count HEAD)"
+          if "$GITLEAKS_BIN" git . --log-opts=HEAD --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+               --redact --no-banner --report-format template --report-template "$tmpl" --report-path "$report"; then
+            echo "no leaks in the full history of HEAD"
+          else
+            rc=$?
+            echo "::error::gitleaks exited $rc over the full history of HEAD; findings (rule, file:line, commit; values redacted):"
+            cat "$report"
+            exit 1
+          fi
 
   # ---------------------------------------------------------------------------
   build-exe:
@@ -360,13 +535,18 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [lint, security, no-coverage-escape-hatches, coverage-gate]
     runs-on: windows-latest
+    # Stated, not measured (this job has never run): ~15 min for an uncached
+    # install of requirements.txt + kivy[base] + PyInstaller and a PyInstaller
+    # build of the Kivy app; 45 min leaves 3x headroom.
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
       # .gitignore currently ignores '*.spec', so WhatsAppArchiveViewer.spec is
       # NOT tracked. Fail here with a usable message rather than letting
@@ -399,7 +579,7 @@ jobs:
           test -f "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
           ls -l "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: WhatsAppArchiveViewer-${{ github.ref_name }}
           path: dist/WhatsAppArchiveViewer/

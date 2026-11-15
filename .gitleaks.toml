@@ -27,10 +27,15 @@
 #   only. Adding a random-looking constant is expected to fail this scan;
 #   the fix is to use a patterned value, not to widen the allowlist.
 #
-# Run (working tree, what a pre-push / CI lane should use):
+# Run (working tree):
 #   gitleaks dir . --config .gitleaks.toml --redact --no-banner
-# Run (full history, before the first push of a rewritten branch):
-#   gitleaks git . --config .gitleaks.toml --redact --no-banner
+# Run (full history of the branch, as CI's secret-scan job does; .gitleaksignore
+# holds the reviewed fingerprints):
+#   gitleaks git . --log-opts=HEAD --config .gitleaks.toml --redact --no-banner
+# Never a plain `gitleaks git .` in a local clone: without --log-opts it scans
+# every local ref, including never-pushed refs/claude-checkpoints/ that the
+# pre-push gate refuses (O-4); their findings must never go into
+# .gitleaksignore.
 #
 # --redact is mandatory in CI: without it a finding prints the secret into
 # the build log, which is usually more public than the repo.
@@ -228,4 +233,74 @@ targetRules = ["generic-api-key"]
 regexTarget = "secret"
 regexes = [
   '''^allow_broken_seal=(?:True|False)$''',
+]
+
+# ---------------------------------------------------------------------------
+# Exact value, one file, one rule: the sha256 of the pinned gitleaks release
+# asset (gitleaks_8.30.1_linux_x64.tar.gz) that the secret-scan job in
+# .github/workflows/ci.yml verifies before running it (GITLEAKS_SHA256). It is
+# a public digest of a public file, published in that release's own
+# checksums file, not a key. Any other 64-hex value in ci.yml still fires; a
+# gitleaks version bump replaces this value together with the one in ci.yml.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "sha256 of the pinned gitleaks 8.30.1 linux_x64 release asset (GITLEAKS_SHA256 in ci.yml)"
+targetRules = ["wa-e2e-key-or-hex-blob"]
+condition = "AND"
+paths = ['''^\.github/workflows/ci\.yml$''']
+regexTarget = "secret"
+regexes = [
+  '''^551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb$''',
+]
+
+# ---------------------------------------------------------------------------
+# Structural exceptions (plan v13 2a (c)): a sha256 digest is allowed only
+# INSIDE one of three named structures, and only in that structure's named
+# paths. Each entry
+#   * targets only the two hex rules above (rules 1 and 2),
+#   * needs BOTH its path and its line shape (condition = "AND"; the default
+#     OR would let a path match alone allowlist the whole file),
+#   * matches the WHOLE line (regexTarget = "line", anchored ^...$): the line
+#     may hold hex runs of at most 31 characters (dates, versions, short
+#     ids) and digests inside the named structure, and nothing else.
+# So a bare digest line in a lock file, a second digest beside a structure
+# on the same line, the structure in any other path, and a digest anywhere
+# else all still fire. Both states are probed on every CI run by the
+# secret-scan job (step "Structural-allowlist probes"), with random values
+# made at run time.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "sha256 pin in a hash-locked requirements file: --hash=sha256:<64hex> in requirements*.lock"
+targetRules = ["wa-e2e-key-or-hex-blob", "wa-pasted-binary-in-tests-or-docs"]
+condition = "AND"
+paths = ['''^requirements[^/]*\.lock$''']
+regexTarget = "line"
+regexes = [
+  '''^(?:[^0-9A-Fa-f]|[0-9A-Fa-f]{1,31}(?:[^0-9A-Fa-f]|$)|--hash=sha256:[0-9a-f]{64}(?:[^0-9A-Fa-f]|$))*$''',
+]
+
+[[allowlists]]
+description = "sha256 of a golden file: \"sha256\": \"<64hex>\" in tests/golden/*.json"
+targetRules = ["wa-e2e-key-or-hex-blob", "wa-pasted-binary-in-tests-or-docs"]
+condition = "AND"
+paths = ['''^tests/golden/[^/]+\.json$''']
+regexTarget = "line"
+regexes = [
+  '''^(?:[^0-9A-Fa-f]|[0-9A-Fa-f]{1,31}(?:[^0-9A-Fa-f]|$)|"sha256"[ \t]*:[ \t]*"[0-9a-f]{64}")*$''',
+]
+
+[[allowlists]]
+# A Markdown table row (starts and ends with `|`) in which every cell is
+# either exactly one digest (optionally in backticks) or holds no hex run
+# longer than 31 characters. The leading [\r\n] is there because gitleaks
+# 8.30.1 hands a rule's "line" over with the preceding newline attached for
+# every line but a fragment's first (measured: without it the probe row in
+# SOURCE.md, its third line, was still reported).
+description = "sha256 column of a public-fixture provenance table: a cell that is exactly <64hex> in tests/fixtures/public/**/SOURCE.md"
+targetRules = ["wa-e2e-key-or-hex-blob", "wa-pasted-binary-in-tests-or-docs"]
+condition = "AND"
+paths = ['''^tests/fixtures/public/(?:[^/]+/)*SOURCE\.md$''']
+regexTarget = "line"
+regexes = [
+  '''^[\r\n \t]*\|(?:(?:[ \t]*`?[0-9a-f]{64}`?[ \t]*|(?:[^|0-9A-Fa-f]|[0-9A-Fa-f]{1,31}[^|0-9A-Fa-f])*[0-9A-Fa-f]{0,31})\|)+[ \t\r]*$''',
 ]

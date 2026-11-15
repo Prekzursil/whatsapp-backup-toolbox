@@ -1,0 +1,78 @@
+name: scheduled
+
+# Scheduled lanes of the hybrid CI (O-13): nightly, daily and weekly.
+#
+# SKELETON from WU-0.3c (part 1); WU-3.9 fills each lane. Until then every job
+# is guarded by `if: false && ...`, which is always false (`&&` stops at the
+# literal false), so GitHub shows the job as skipped. A bare `if: false` would
+# do the same, but actionlint's if-cond check reports a constant condition as
+# an error; the part after `false &&` selects the lane's own cron and does
+# nothing while the guard is there. A skipped job is never counted as green: it ran nothing and
+# is no evidence for any claim. Each placeholder step also exits 1, so a guard
+# removed before its lane is filled turns the job red, never green.
+#
+# Scheduled jobs never block merges and are never in `ci-ok` (O-13, plan
+# section 2): `ci-ok` lives in ci.yml and needs PR-time jobs only (a job's
+# `needs` cannot reach a job in another workflow file anyway). Once WU-3.9 has
+# filled a lane, a failing run opens or updates an issue and blocks the next
+# release until it is fixed or triaged.
+#
+# Lanes (O-13; WU-3.9 adds the parts it names in the jobs below):
+#   nightly  1 h fuzzing per parser, 10,000 property examples, end-to-end journeys
+#   daily    dependency audit
+#   weekly   CodeQL; Dependabot runs weekly from .github/dependabot.yml
+# The crons are UTC, at minutes off the hour (GitHub delays scheduled runs most
+# at the start of an hour), and distinct, so a filled job can select its lane
+# with github.event.schedule.
+#
+# timeout-minutes: 5 covers the one-line placeholder; the unit that fills a job
+# sizes its timeout for the real work.
+
+on:
+  schedule:
+    - cron: "17 1 * * *"  # nightly lane
+    - cron: "43 5 * * *"  # daily lane
+    - cron: "29 3 * * 1"  # weekly lane (Mondays)
+  workflow_dispatch:
+
+# Nothing is checked out and no token is used yet; each job gets only the
+# permissions it needs when it is filled.
+permissions: {}
+
+concurrency:
+  # One group per lane, so a long nightly run never holds up the daily lane;
+  # a running lane is never cancelled by its next run.
+  group: scheduled-${{ github.ref }}-${{ github.event.schedule || 'dispatch' }}
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    # Skeleton until WU-3.9 fills the nightly lane: 1 h fuzzing per parser
+    # (WU-3.5), 10,000 property examples, the full mutation report (WU-3.4)
+    # and the packaged end-to-end journeys.
+    name: nightly lane
+    if: false && github.event.schedule == '17 1 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::the nightly lane is a skeleton until WU-3.9" && exit 1
+
+  daily:
+    # Skeleton until WU-3.9 fills the daily lane: the dependency audit
+    # (WU-1.8a) and the crash-report triage check (WU-1.9).
+    name: daily lane
+    if: false && github.event.schedule == '43 5 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::the daily lane is a skeleton until WU-3.9" && exit 1
+
+  weekly:
+    # Skeleton until WU-3.9 fills the weekly lane: CodeQL (WU-3.7d) and the
+    # smoke of the published release.
+    name: weekly lane
+    if: false && github.event.schedule == '29 3 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::the weekly lane is a skeleton until WU-3.9" && exit 1

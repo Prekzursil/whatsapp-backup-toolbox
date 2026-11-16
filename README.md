@@ -1,9 +1,32 @@
-# WhatsApp Archive Viewer
+# WhatsApp Backup Toolbox
 
-Free, open-source, cross-platform tool to **acquire, decrypt, reconcile and read**
-WhatsApp message archives (`msgstore.db`) from **more than one phone**, merge them
-into a single canonical store with a machine-checkable zero-loss proof, and report
-exactly which messages are missing from where.
+Free, open-source toolbox for **your own** WhatsApp backups. It can:
+
+- **acquire** backups from Android phones (adb) and from unencrypted iPhone (iTunes/Finder) backups
+  (its tests so far use fakes and synthetic backups, not a real device);
+- **decrypt** crypt14 and crypt15 backups (crypt12 is planned);
+- **merge** the histories of several Android phones into one store, with a machine-checkable zero-loss proof by
+  message identity (merging an iPhone history directly is planned; merging an older Android store that keeps its
+  messages in the flat `messages` table is planned too: until then such a store is not merged, yet the proof can
+  still report PASS for it);
+- **report gaps**: which messages are missing from where;
+- **check and repair** a merged payload for defects WhatsApp's importer rejects silently;
+- **re-encrypt** a payload as crypt15 with a correct integrity seal (from Python for now; no command yet);
+- **view** a store in a desktop app (Windows; its chat list does not yet show chats that lack a valid last-message
+  pointer, which includes every chat a merge creates), or work from the command line (`python wv.py`).
+
+Restoring a merged backup onto a phone has **never worked yet**: see [Honest status](#honest-status).
+
+> **Based on** [whatsapp-msgstore-viewer](https://github.com/absadiki/whatsapp-msgstore-viewer) by
+> [absadiki](https://github.com/absadiki) (GPL-3.0), extended into a full backup toolbox.
+> This repository: [Prekzursil/whatsapp-backup-toolbox](https://github.com/Prekzursil/whatsapp-backup-toolbox).
+> Public test data (being added to the tests): [Joshua Hickman](https://thebinaryhick.blog)'s forensic images —
+> [Android 10](https://digitalcorpora.org/corpora/cell-phones/android-10/),
+> [Android 13](https://digitalcorpora.org/corpora/cell-phones/android-13-image/) and
+> [iOS 17](https://corp.digitalcorpora.org/corpora/mobile/iOS17/), published on Digital Corpora.
+>
+> Not affiliated with, endorsed by or sponsored by WhatsApp LLC or Meta Platforms, Inc. "WhatsApp" is a trademark
+> of WhatsApp LLC and is used here only to describe what this toolbox works with.
 
 <p align="center">
   <img src="./assets/demo/demo_gif_2.gif" alt="Viewer demo">
@@ -80,8 +103,8 @@ intermediate file with any SQLite tool, and resume later.
 ### Install
 
 ```bash
-git clone https://github.com/Prekzursil/whatsapp-msgstore-viewer
-cd whatsapp-msgstore-viewer
+git clone https://github.com/Prekzursil/whatsapp-backup-toolbox
+cd whatsapp-backup-toolbox
 
 python -m venv .venv
 # Windows:        .venv\Scripts\activate
@@ -512,9 +535,9 @@ measure.
 **GNU General Public License, version 3 or later (GPL-3.0-or-later).** See
 [LICENSE](./LICENSE).
 
-This repository is a **fork** of
-[absadiki/whatsapp-msgstore-viewer](https://github.com/absadiki/whatsapp-msgstore-viewer),
-which is GPLv3. The fork therefore stays GPL-3.0-or-later, and **anything
+This project started as a fork of
+[absadiki/whatsapp-msgstore-viewer](https://github.com/absadiki/whatsapp-msgstore-viewer)
+(GPLv3) and is now a separate repository. It stays GPL-3.0-or-later, and **anything
 integrated into it and distributed with it inherits that license** — if you
 vendor third-party code here, its license must be GPLv3-compatible, and if you
 distribute a build of this project you must offer the corresponding source under
@@ -529,7 +552,7 @@ by [ElDavoo](https://github.com/ElDavoo), vendored under `decryption/dbs/`. See
 
 ## Disclaimer
 
-This project is **not endorsed or certified by WhatsApp Inc.** It is intended for
+This project is **not affiliated with, endorsed by or certified by WhatsApp LLC or Meta Platforms, Inc.** It is intended for
 **personal and educational use on your own data** — reading and reorganising
 archives of conversations you are a party to. Decrypting someone else's backup
 without their consent is very likely illegal where you live.

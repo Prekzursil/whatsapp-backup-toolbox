@@ -19,7 +19,7 @@ classifiers = [
 # 3.11 is the real floor, not an aspiration:
 #   * dbs/abstract_db.py opens an in-memory store with
 #     sqlite3.Connection.deserialize, which only exists on CPython 3.11+;
-#   * the pinned protobuf 5.29.6 / pycryptodomex 3.19.1 target a modern
+#   * the pinned protobuf 7.36.2 / pycryptodomex 3.24.2 target a modern
 #     interpreter, and nothing in this repo has ever been run on 3.8.
 # The previous ">=3.8" was a stale inherited claim that nothing verified.
 # CI gates on 3.12; development happens on 3.12-3.14.

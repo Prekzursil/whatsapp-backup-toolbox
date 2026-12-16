@@ -52,11 +52,11 @@ concurrency:
 env:
   # 3.12 is the interpreter .coverage-thresholds.json declares for the coverage
   # gate (enforcement.ci.pythonVersion); keep the two in step. It is not forced
-  # by pycryptodomex==3.19.1 (the version requirements.txt ships, and therefore
+  # by pycryptodomex==3.24.2 (the version requirements.txt ships, and therefore
   # the one the decrypt path must be tested against): that release ships its
-  # CPython 3 wheels as cp35-abi3, so on Windows x64 and on Linux x86_64 the
+  # CPython 3 wheels as cp37-abi3, so on Windows x64 and on Linux x86_64 the
   # same wheel is installable on CPython 3.12, 3.13 and 3.14 (standard builds,
-  # not free-threaded; PyPI's file list, read 15.11.2026).
+  # not free-threaded; PyPI's file list, read 16.12.2026).
   PYTHON_VERSION: "3.12"
 
 jobs:

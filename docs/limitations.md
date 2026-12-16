@@ -267,10 +267,13 @@ platform-independent - but that fix is reasoned and locally verified on
 Windows only, **not** confirmed by a Linux run. Treat the ubuntu leg as
 `NOT-CHECKED` until it has actually reported.
 
-There is no Python-version matrix: CI pins a single 3.12, because
-`pycryptodomex==3.19.1` (the version `requirements.txt` ships, and therefore
-the one a decryption tool must be gated against) publishes cp312 wheels but
-none for 3.13/3.14. Consequence: regressions specific to 3.13/3.14 are not
+There is no Python-version matrix: CI pins a single 3.12, the interpreter
+`.coverage-thresholds.json` declares for the gate. That is a choice, not a
+constraint of the crypto package: `pycryptodomex==3.24.2` (the version
+`requirements.txt` ships, and therefore the one a decryption tool must be
+gated against) publishes one stable-ABI wheel per platform (`cp37-abi3`),
+which installs on CPython 3.12, 3.13 and 3.14 alike (PyPI's file list, read
+16.12.2026). Consequence: regressions specific to 3.13/3.14 are not
 caught by CI even though development happens on 3.14.
 
 ### 5.6 Documentation scope

@@ -428,11 +428,14 @@ CI **is** configured: `.coverage-thresholds.json` declares the gated surface and
 the thresholds, and `.github/workflows/ci.yml` runs lint (`ruff` + `black`),
 `bandit`, an escape-hatch grep, the 100% line+branch coverage gate on
 ubuntu-latest **and** windows-latest, and `gitleaks` over full history — with a
-tag-only PyInstaller build job. Nothing in it is `continue-on-error`.
+PyInstaller build job for tags that also runs on pull requests as a shadow
+gate. Nothing in it is `continue-on-error`.
 
-**But none of those jobs has ever executed**, because this workflow is not yet on
-`origin/main`. Until each has been seen to fail once and has reported on ≥3
-consecutive PRs, every one of them is `NOT-CHECKED` — never green. Details and
+**This workflow is not on `origin/main` yet.** It ran on GitHub for the first
+time on 2026-12-16, on the branch that carries it and on its pull request, and
+every gating job was green on both legs. One green run is no track record:
+until each job has been seen to fail once and has reported on ≥3 consecutive
+PRs, every one of them stays `NOT-CHECKED` — never green. Details and
 the per-job status table: [docs/limitations.md §5.2](docs/limitations.md).
 
 For the record, as the correction to a false claim: on **2026-11-05** at the start

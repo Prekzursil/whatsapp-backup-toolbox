@@ -152,35 +152,41 @@ way: a claim of "100% coverage, 102 tests green" was made earlier in this
 project's history and was **false** — the measured figure was 87% combined
 (88.71% line / 81.44% branch).
 
-### 5.2 CI: what exists, and what has never actually run
+### 5.2 CI: what exists, and what its runs have shown
 
 `.github/workflows/ci.yml` and `.coverage-thresholds.json` both exist.
 `.coverage-thresholds.json` is the declarative SSOT (gated file list, the three
-`100` thresholds, the verbatim enforcement command); `ci.yml` carries six jobs:
+`100` thresholds, the verbatim enforcement command); `ci.yml` carries seven jobs:
 
 | job | gates on | status |
 |---|---|---|
-| `lint` | `ruff` + `black --check` on `Utility` + `wv.py` | runs on every push/PR |
-| `security` | `bandit --severity-level medium` | runs on every push/PR |
-| `no-coverage-escape-hatches` | greps for `pragma: no cover`, skip/skipif/xfail/`importorskip`, `--no-cov`, unjustified `# nosec`, competing coverage configs | runs on every push/PR |
-| `coverage-gate` | the enforcement command, 100% line+branch, on **ubuntu-latest and windows-latest** | runs on every push/PR |
-| `secret-scan` | `gitleaks` over **full history** (`fetch-depth: 0`) | runs on every push/PR |
-| `build-exe` | PyInstaller + exe smoke | **tags only** (`refs/tags/v*`) |
+| `lint` | `ruff` + `black --check` on `Utility` + `wv.py` | green on GitHub, 16.12.2026 |
+| `security` | `bandit --severity-level medium` | green on GitHub, 16.12.2026 |
+| `no-coverage-escape-hatches` | greps for `pragma: no cover`, skip/skipif/xfail/`importorskip`, `--no-cov`, unjustified `# nosec`, competing coverage configs | green on GitHub, 16.12.2026 |
+| `coverage-gate` | the enforcement command, 100% line+branch, on **ubuntu-latest and windows-latest** | green on GitHub on both legs, 16.12.2026 |
+| `secret-scan` | `gitleaks` over **full history** (`fetch-depth: 0`) | green on GitHub, 16.12.2026 |
+| `ci-ok` | passes only when every job above has passed | green on GitHub, 16.12.2026 |
+| `build-exe` | PyInstaller + exe smoke | **tags only** (`refs/tags/v*`); on pull requests it runs as a shadow gate outside `ci-ok` — **cancelled at its 45-minute limit on 16.12.2026** |
 
 The file has no `continue-on-error`, no `|| true`, and one declared
 non-blocking step (`ruff --exit-zero` on the legacy Kivy GUI, named "report
 only, not a gate" and scoped to paths no gate covers, so it cannot mask a
 gated-surface finding).
 
-**The honest caveat: none of it has ever executed on GitHub.** `origin/main` does
-not yet contain this workflow, so by the project's own assurance floor — a gate
-counts only once it has been **seen to fail at least once** and has reported on
-**≥3 consecutive PRs** — all six jobs are at zero and are `NOT-CHECKED`.
+**The honest caveat: it has run on GitHub once, and never on a merged change.**
+`origin/main` does not yet contain this workflow. On 16.12.2026 it ran on the
+branch that carries it (runs 49723219081 and 49724918245) and on the merge
+commit of its pull request (run 49725050287): `lint`, `security`,
+`no-coverage-escape-hatches`, `secret-scan` and both legs of `coverage-gate`
+were green each time. By the project's own assurance floor — a gate counts only
+once it has been **seen to fail at least once** and has reported on **≥3
+consecutive PRs** — the jobs stay `NOT-CHECKED`: nothing in them has been seen
+to fail on GitHub yet.
 
-What *has* been done is a local rehearsal, which is weaker than a CI run but
-much stronger than reading the YAML. In a **fresh CPython 3.12.10 virtualenv
-built from `requirements-dev.txt` alone** (the same interpreter and the same
-install line CI uses), on windows:
+Before that first run, what had been done was a local rehearsal, which is
+weaker than a CI run but much stronger than reading the YAML. In a **fresh
+CPython 3.12.10 virtualenv built from `requirements-dev.txt` alone** (the same
+interpreter and the same install line CI uses), on windows:
 
 - `ruff`, `black --check`, `bandit --severity-level medium` — all pass;
 - the escape-hatch greps and the threshold-agreement check — both pass;
@@ -198,12 +204,15 @@ green there; in a clean venv it failed with `ModuleNotFoundError: No module
 named 'javaobj'`. The coverage-gate job would have gone red on both matrix legs
 on the first push — at 100.00% coverage, with 864 of 865 tests passing.
 
-Still genuinely unrehearsed: **`secret-scan`** (needs `gitleaks-action` and a
-GitHub token; the gitleaks *binary* was run locally against the working tree and
-reports 0 findings, but the action itself and its full-history scan have not
-run) and **`build-exe`** (needs a tagged Windows runner and a PyInstaller
-build). The **ubuntu-latest** leg of the coverage matrix has never been
-executed by anyone on current code either — see §5.5.
+Still not shown on GitHub: any failure of the six gates above, and the tag-only
+path of **`build-exe`** (the upload of a release exe). The pull-request shadow
+build of that job ran for the first time on 16.12.2026 and did not finish: it
+was cancelled at its 45-minute limit, and the last output before that was
+Kivy's graphics probe failing over and over (OpenGL version 1.1, "GDI Generic"
+— the hosted Windows runner has no usable OpenGL for PyInstaller's analysis).
+Until that is solved, a build of the exe on GitHub cannot be counted on; the
+installed app was built on a developer machine. The **ubuntu-latest** leg, by
+contrast, ran the same day and reported — see §5.5.
 
 Treat any gate that was not run as `NOT-CHECKED` — never as a pass. A
 budget-aborted or skipped check is not green.
@@ -250,22 +259,26 @@ is not surprised. All are in the untested, un-gated GUI layer:
 |---|---|
 | Windows / CPython 3.14.6 | suite green, gated surface 100.00% (measured) |
 | Windows / CPython 3.12.10, fresh venv from `requirements-dev.txt` | suite green, gated surface 100.00% (measured - this is the CI interpreter) |
-| **ubuntu-latest / CPython 3.12** | **NOT-CHECKED** |
+| ubuntu-latest / CPython 3.12.16 (GitHub Actions) | suite green, gated surface 100.00% (measured - three runs on 16.12.2026) |
 
-The Linux leg has never been run against current code. It is a real gate in
-`ci.yml` and it must not be deleted if it goes red - it has already earned its
-place once: an earlier Linux run, on older code, found two genuine portability
-defects that the Windows leg structurally cannot see, both in
-`tests/test_acquisition.py::TestItunesRoots`. The cause was expectations
+Until 16.12.2026 the Linux leg had never been run against current code. It is
+a real gate in `ci.yml` and it must not be deleted if it goes red - it has
+already earned its place once: an earlier Linux run, on older code, found two
+genuine portability defects that the Windows leg structurally cannot see, both
+in `tests/test_acquisition.py::TestItunesRoots`. The cause was expectations
 written as single backslash string literals, e.g.
 `Path(r"C:\\Users\\u\\AppData\\Roaming\\Apple Computer\\MobileSync\\Backup")`, which is four path
 components on Windows but **one** on Linux, where a backslash is an ordinary
 filename character. Because `_mobilesync_roots` takes `platform` as a
 parameter instead of reading `sys.platform`, those win32 cells execute on
 every OS. Those expectations are now built by joining components, so they are
-platform-independent - but that fix is reasoned and locally verified on
-Windows only, **not** confirmed by a Linux run. Treat the ubuntu leg as
-`NOT-CHECKED` until it has actually reported.
+platform-independent. The leg confirmed that on 16.12.2026: **1,306 passed,
+2,246 statements and 774 branches at 100.00 %**, on `ubuntu-latest` with
+CPython 3.12.16, on the branch (runs 49723219081 and 49724918245) and on the
+merge commit of pull request 11 (run 49725050287), the latter with the
+dependency versions `main` ships. That confirms the fix and nothing more: the
+win32 cells still execute on every OS, so the leg stays, and it has not yet
+been seen to fail on this code.
 
 There is no Python-version matrix: CI pins a single 3.12, the interpreter
 `.coverage-thresholds.json` declares for the gate. That is a choice, not a

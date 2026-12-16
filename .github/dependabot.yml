@@ -24,6 +24,10 @@ updates:
   # Every pip manifest in the tree: requirements.txt, requirements-dev.txt and
   # pyproject.toml at the root, and the vendored decrypter's requirements.txt,
   # whose pins mirror the root ones and have been bumped together with them.
+  # An earlier version of this file left that subtree out, so as not to patch
+  # vendored code. Only the manifest is listed here, never the code: the three
+  # pins have to track what the root installs, and tests/test_ci_skeletons.py
+  # requires every pip manifest in the tree to be covered.
   - package-ecosystem: "pip"
     directories:
       - "/"

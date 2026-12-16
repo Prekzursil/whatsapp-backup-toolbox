@@ -1,0 +1,87 @@
+name: release
+
+# Release workflow (T3-1; plan v13 Phase 8a).
+#
+# SKELETON from WU-0.3c (part 1); Phase 8a fills it, with both exes and the
+# packaged smoke from WU-3.6, the build lock from WU-3.7a, the claims check
+# from WU-3.8 and the scheduled-lane rule of the release gate from WU-3.9.
+# Until then every job is guarded by `if: false && ...`, which is always false
+# (`&&` stops at the literal false), so GitHub shows the job as skipped. A bare
+# `if: false` would do the same, but actionlint's if-cond check reports a
+# constant condition as an error; the part after `false &&` (a tag-ref check)
+# does nothing while the guard is there, and Phase 8a sets each job's real
+# condition. A skipped job is
+# never counted as green: it ran nothing and proves no release. Each
+# placeholder step also exits 1, so a guard removed before its job is filled
+# turns the job red, never green.
+#
+# Release jobs are not PR-time jobs and are never in `ci-ok` (O-13, plan
+# section 2).
+#
+# Triggers: a pushed `v*` tag, or a manual dispatch. Phase 8a's dry run is a
+# dispatch on a `test-*` tag, outside the `v*` filter on purpose, and it skips
+# the attest and publish steps.
+#
+# timeout-minutes: 5 covers the one-line placeholder; Phase 8a sizes each
+# job's timeout for the real work.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Nothing is checked out and no token is used yet; Phase 8a gives each job only
+# the permissions it needs (the plan names id-token: write and attestations:
+# write for the build-provenance attestation).
+permissions: {}
+
+concurrency:
+  # One release run at a time; a running release is never cancelled.
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Filled in Phase 8a: tag == version.py == CHANGELOG; for 2.0.0 no parity
+    # screen file in the release commit (O-5); the claims check (WU-3.8); each
+    # scheduled lane's latest run on main green, or red under an unexpired
+    # triage (WU-3.9).
+    name: release gate
+    if: false && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::the release gate is a skeleton until Phase 8a" && exit 1
+
+  build:
+    # Filled in Phase 8a: both exes (WU-3.6, O-3) built from the build lock
+    # (WU-3.7a), their SHA256SUMS and a draft release.
+    name: build both exes
+    needs: gate
+    if: false && startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::the release build is a skeleton until Phase 8a" && exit 1
+
+  smoke:
+    # Filled in Phase 8a: the packaged smoke (WU-3.6) of the drafted exes.
+    name: packaged smoke
+    needs: build
+    if: false && startsWith(github.ref, 'refs/tags/')
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::the release smoke is a skeleton until Phase 8a" && exit 1
+
+  publish:
+    # Filled in Phase 8a: the build-provenance attestation, then publish the
+    # draft; the dry run skips both.
+    name: attest and publish
+    needs: smoke
+    if: false && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "::error::release publishing is a skeleton until Phase 8a" && exit 1

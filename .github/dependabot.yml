@@ -1,15 +1,40 @@
-# Dependabot version updates — fleet security standard.
-# Weekly, every ecosystem present, zero ignored updates.
-# The vendored decrypter subtree is excluded from version updates: it is
-# upstream code kept verbatim (see decryption/dbs/.../README), and patching
-# it in place would silently fork the vendored tool.
+# Dependabot VERSION updates (plan v13 WU-0.3c; O-13 puts Dependabot in the
+# weekly lane). This file is not a scanner: vulnerability alerts and security
+# updates are repository settings, read back in WU-0.4, not configured here.
+# WU-3.7a adds the hash-locked files and keeps them in agreement with these
+# manifests (a Dependabot PR regenerates the lock in the same PR).
+#
+# cooldown: Dependabot waits 7 days after a version is published before it
+# proposes it, so a hijacked or broken release has time to be caught first
+# (7 days is also the least that zizmor's dependabot-cooldown audit accepts).
+# open-pull-requests-limit: kept small (Dependabot's default is 5), so the
+# version-update PRs stay few enough to review and merge one at a time.
 version: 2
 updates:
-  - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "weekly"
+  # The actions used by the workflows under .github/workflows.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+
+  # Every pip manifest in the tree: requirements.txt, requirements-dev.txt and
+  # pyproject.toml at the root, and the vendored decrypter's requirements.txt,
+  # whose pins mirror the root ones and have been bumped together with them.
+  # An earlier version of this file left that subtree out, so as not to patch
+  # vendored code. Only the manifest is listed here, never the code: the three
+  # pins have to track what the root installs, and tests/test_ci_skeletons.py
+  # requires every pip manifest in the tree to be covered.
+  - package-ecosystem: "pip"
+    directories:
+      - "/"
+      - "/decryption/dbs/WhatsAppCrypt14Crypt15Decrypter"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3

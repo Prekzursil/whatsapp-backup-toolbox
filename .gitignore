@@ -32,6 +32,9 @@ MANIFEST
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# ...but the shipped build recipe MUST be tracked, or the tag-triggered
+# PyInstaller job has no spec to build from (ci.yml asserts it exists).
+!WhatsAppArchiveViewer.spec
 
 # Installer logs
 pip-log.txt
@@ -131,3 +134,16 @@ dmypy.json
 .idea
 dbs/test/
 .serena/
+
+# Local virtualenv used by the Kivy GUI. `venv/` and `.venv` were listed but
+# not this name, so a careless `git add -A` would have committed a whole
+# virtualenv to a PUBLIC repo.
+wmv-venv/
+
+# PyInstaller build transcript: ~69 MB, regenerable, and produced while the
+# decrypt path was being developed, so it must never be published.
+build_log.txt
+
+# Coverage data files written by parallel measurement runs (.coverage.* is
+# already covered above; this catches the bare combined file too).
+.coverage

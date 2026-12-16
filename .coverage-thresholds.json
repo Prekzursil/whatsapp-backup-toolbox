@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Coverage SSOT for whatsapp-msgstore-viewer. The GATED app surface is exactly Utility/reconciler.py, Utility/acquisition.py, Utility/decryptor.py, Utility/Utils.py, Utility/observer.py, Utility/sqlite_uri.py, Utility/removal_manifest.py and wv.py (every Utility module: pyproject measures source = ['.'] minus the omit list, so a new Utility module is gated the moment it exists -- keep this list in step). The legacy Kivy GUI (main.py, View/, Controller/, Model/, dbs/, decryption/, libs/) is explicitly OUT of this gate and is tracked separately -- do NOT widen the gate by adding GUI paths, that inflates the number without testing anything. The mechanical enforcement point is the [tool.coverage] block in pyproject.toml (source = ['.'] minus an omit list, branch = true, fail_under = 100); this file is the declarative source of truth that the CI job 'coverage-gate' asserts pyproject still agrees with, so the three declarations of 100 cannot drift apart silently.",
+  "scope": {
+    "gated": [
+      "Utility/reconciler.py",
+      "Utility/acquisition.py",
+      "Utility/decryptor.py",
+      "Utility/Utils.py",
+      "Utility/observer.py",
+      "Utility/sqlite_uri.py",
+      "Utility/removal_manifest.py",
+      "wv.py"
+    ],
+    "excluded": [
+      "main.py",
+      "run_wmv.pyw",
+      "version.py",
+      "View/",
+      "Controller/",
+      "Model/",
+      "dbs/",
+      "decryption/",
+      "libs/",
+      "tests/",
+      "build/",
+      "dist/",
+      "wmv-venv/"
+    ],
+    "excludedRationale": "Legacy upstream Kivy GUI inherited from absadiki/whatsapp-msgstore-viewer, plus non-product directories. Out of the 100% gate by decision, not by accident."
+  },
+  "thresholds": {
+    "lines": 100,
+    "statements": 100,
+    "branches": 100
+  },
+  "thresholdsNote": "'functions' is deliberately ABSENT rather than set to 100: coverage.py measures statements (reported as 'Stmts') and branches, and has no function-level metric. Declaring a function threshold here would be a gate that nothing enforces. 'statements' and 'lines' are the same measured quantity in coverage.py and are both listed only because different readers key on different names.",
+  "enforcement": {
+    "command": "python -I -X utf8 -m pytest tests/ --cov --cov-branch --cov-report=term-missing --cov-fail-under=100",
+    "commandNote": "Run from the repository root. Bare '--cov' intentionally takes its scope from [tool.coverage.run] source/omit in pyproject.toml, so the gated surface is defined in exactly one place. '-I' (isolated) is why tests/conftest.py puts the project root on sys.path. '-X utf8' is required on Windows: the fixtures carry non-ASCII chat content. Verified runnable on Windows 11 / CPython 3.12.10 and used verbatim by .github/workflows/ci.yml.",
+    "blocking": true,
+    "blockPRCreation": true,
+    "blockTaskCompletion": true,
+    "ci": {
+      "workflow": ".github/workflows/ci.yml",
+      "job": "coverage-gate",
+      "pythonVersion": "3.12",
+      "os": ["ubuntu-latest", "windows-latest"]
+    },
+    "description": "Orchestrator and agents MUST run enforcement.command and read the real measured number before claiming coverage, creating a PR, or marking a task complete. A run that was aborted, budget-capped, or skipped is NOT-CHECKED -- never green. Faking the number is a task failure: no '# pragma: no cover' to dodge a line (CI job 'no-coverage-escape-hatches' fails if one is introduced into the gated surface), no skip/xfail to dodge a failure, no '--no-cov', no weakened assertions. A genuinely unreachable line is reported as a residual with its reason, not hidden."
+  }
+}

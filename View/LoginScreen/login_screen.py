@@ -6,10 +6,11 @@ Login screen
 """
 
 import os
+import sys
 import webbrowser
 from typing import NoReturn
 from kivy.metrics import dp
-from kivy.properties import StringProperty
+from kivy.properties import BooleanProperty, StringProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.scrollview import ScrollView
 from kivymd.app import MDApp
@@ -29,6 +30,11 @@ class TextFieldFileManager(MDRelativeLayout):
     text = StringProperty()
     hint_text = StringProperty()
     helper_text = StringProperty()
+    #: When True the field is a secret: it renders masked and grows an
+    #: eye button that temporarily reveals what was typed.
+    password = BooleanProperty(False)
+    #: Whether the secret is currently revealed (never persisted).
+    reveal = BooleanProperty(False)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -36,6 +42,11 @@ class TextFieldFileManager(MDRelativeLayout):
         self.file_manager = MDFileManager(
             exit_manager=self.exit_manager, select_path=self.select_path
         )
+
+    def toggle_reveal(self):
+        """Flip the masked/revealed state of a secret field."""
+        self.reveal = not self.reveal
+        return self.reveal
 
     def file_manager_open(self):
         self.file_manager.show(os.path.expanduser("~"))  # output manager to the screen
@@ -141,11 +152,20 @@ class LoginScreenView(BaseScreenView):
             content_cls=self.about,
         )
 
-        self.key_file_widget = TextFieldFileManager(id='key_file', hint_text="Key",
-                            pos_hint={"center_x": .5, "center_y": .5},
-                            helper_text="To decrypt the database")
-        
+        # The key field is a secret: masked by default, with an eye button to
+        # reveal it, and never written to login_data.json.
+        self.key_file_widget = TextFieldFileManager(
+            id='key_file', hint_text="Key",
+            pos_hint={"center_x": .5, "center_y": .5},
+            password=True,
+            helper_text="crypt15: the 64-character hex E2E key  |  "
+                        "crypt12/14: the path of the 158-byte `key` file")
+
         self.login_data_file = os.path.join(self.app.user_data_dir, "login_data.json")
+
+    def key_text(self):
+        """Return the raw text of the Key field (never logged)."""
+        return self.key_file_widget.text
 
     def set_item(self, text__item):
         self.ids.db_version.text = text__item
@@ -216,7 +236,7 @@ class LoginScreenView(BaseScreenView):
             try:
                 call_log_size_int = int(call_log_size)
                 self.app.call_log_size = call_log_size_int
-            except Exception as e:
+            except Exception:
                 self.show_dialog(msg=f'Call log size`{call_log_size}` is not a number', title='Calls log size error',
                                  auto_dismiss=True)
                 return
@@ -244,19 +264,22 @@ class LoginScreenView(BaseScreenView):
         self.ids.msgstore_file_path.bind(text=self.save_fields)
         self.ids.wa_file_path.bind(text=self.save_fields)
         self.ids.wp_dir.bind(text=self.save_fields)
+        self.ids.phone_file_path.bind(text=self.save_fields)
         self.ids.db_version.bind(text=self.save_fields)
 
-
     def save_fields(self, *args):
+        # NOTE: the Key field is deliberately absent -- key material is never
+        # persisted to login_data.json.
         data = {
             'msgstore_file_path': self.ids.msgstore_file_path.text,
             'wa_file_path': self.ids.wa_file_path.text,
             'wp_dir': self.ids.wp_dir.text,
+            'phone_file_path': self.ids.phone_file_path.text,
             'db_version': self.ids.db_version.text
         }
         with open(self.login_data_file, "w") as f:
             json.dump(data, f)
-    
+
     def on_pre_enter(self, *args):
         try:
             with open(self.login_data_file, "r") as f:
@@ -264,7 +287,19 @@ class LoginScreenView(BaseScreenView):
                 self.ids.msgstore_file_path.text = data.get('msgstore_file_path', '')
                 self.ids.wa_file_path.text = data.get('wa_file_path', '')
                 self.ids.wp_dir.text = data.get('wp_dir', '')
+                self.ids.phone_file_path.text = data.get('phone_file_path', '')
                 self.ids.db_version.text = data.get('db_version', '')
                 self.app.db_version = data.get('db_version', '')
         except FileNotFoundError:
             pass
+        # Re-entering the login screen means the previous session is over:
+        # clear the Key field so key material does not sit in a live widget.
+        self.key_file_widget.text = ''
+        self.key_file_widget.reveal = False
+        # `wv.py view <file>` launches the app with the archive path as a
+        # CLI argument; prefill the msgstore field with it (crypt14/15 files
+        # make LOGIN prompt for the E2E key and decrypt in memory).
+        for arg in sys.argv[1:]:
+            if os.path.isfile(arg):
+                self.ids.msgstore_file_path.text = arg
+                break

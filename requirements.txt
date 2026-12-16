@@ -10,4 +10,3 @@ javaobj-py3==0.6.1
 pycryptodomex==3.24.2
 protobuf==7.36.2
 emoji
-multitasking

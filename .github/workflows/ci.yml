@@ -1,0 +1,713 @@
+name: CI
+
+# What the gates cover. The coverage-gated files are declared in
+# .coverage-thresholds.json `scope.gated` (the SSOT) and are deliberately not
+# copied here, so this file holds no copy of that list to keep in step.
+# coverage-gate measures what pyproject.toml [tool.coverage.run] selects
+# (`source = ["."]` minus its `omit` list). ruff, black, bandit and the
+# escape-hatch greps name their paths in the step itself, so what they check
+# is readable at a glance. secret-scan reads the full history of the ref under
+# test, with .gitleaks.toml and .gitleaksignore.
+#
+# ci-ok, the last job, is the one aggregate check a ruleset can require: it
+# passes only when every pull-request-time gate it needs has passed. build-exe
+# on pull requests is a new gate in shadow, outside ci-ok for now. The comments
+# on those two jobs give the rule (plan v13 section 2, T1-3).
+#
+# The legacy upstream Kivy GUI (main.py, View/, Controller/, Model/, dbs/,
+# decryption/, libs/) is deliberately NOT lint-gated, NOT bandit-scanned and
+# NOT coverage-gated here; one report-only ruff step prints its lint debt. It
+# is inherited code tracked separately.
+#
+# DESIGN RULE FOR THIS FILE: every gate must be able to FAIL.
+# There is no `continue-on-error: true` and no `|| true` anywhere in it. A gate
+# that cannot go red is not a gate, it is decoration -- and a green run that
+# masked a real finding is the exact failure this repo is being hardened
+# against. If a gate must become non-blocking, delete it or say so out loud in
+# the PR; do not neuter it quietly in YAML.
+#
+# SECURITY FLOOR (WU-0.3a; `zizmor --offline` reports 0 findings on this file):
+#   * every `uses:` is pinned to a full commit SHA, with its release tag in a
+#     trailing comment;
+#   * every checkout sets `persist-credentials: false`; no job pushes;
+#   * no dependency cache: this workflow also runs for `v*` tags, whose
+#     build-exe job ships the release exe, and a cache written by a branch run
+#     could poison that build;
+#   * the token is read-only (`permissions` below) and every job has a
+#     `timeout-minutes` sized from its expected run time with headroom.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 3.12 is the interpreter .coverage-thresholds.json declares for the coverage
+  # gate (enforcement.ci.pythonVersion); keep the two in step. It is not forced
+  # by pycryptodomex==3.24.2 (the version requirements.txt ships, and therefore
+  # the one the decrypt path must be tested against): that release ships its
+  # CPython 3 wheels as cp37-abi3, so on Windows x64 and on Linux x86_64 the
+  # same wheel is installable on CPython 3.12, 3.13 and 3.14 (standard builds,
+  # not free-threaded; PyPI's file list, read 16.12.2026).
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  lint:
+    name: lint (ruff + black)
+    runs-on: ubuntu-latest
+    # Expected ~2 min: an uncached install of requirements-dev.txt (10
+    # packages) plus ruff (0.4 s) and black (3.3 s), both measured locally.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dev toolchain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # Scoped to the gated surface. The one waiver (E402 in wv.py, which must
+      # bootstrap sys.path before it can import Utility.*) lives in
+      # pyproject.toml [tool.ruff.lint.per-file-ignores] so that a local
+      # `ruff check Utility wv.py` and this step agree exactly. Every other
+      # E402 in the repo still fails.
+      - name: ruff
+        run: python -m ruff check Utility wv.py
+
+      # --diff so that when this goes red the log already contains the patch.
+      - name: black --check
+        run: python -m black --check --diff Utility wv.py
+
+      # Informational only: prints the lint debt carried by the inherited Kivy
+      # GUI so it stays visible instead of being silently excluded. This step
+      # intentionally does not gate the GUI -- but note it is a plain `ruff
+      # check` on a path that is NOT part of any gate, so it cannot mask a
+      # finding in the gated surface above.
+      - name: ruff on the legacy GUI (report only, not a gate)
+        run: python -m ruff check --statistics --exit-zero main.py View Controller Model dbs decryption libs
+
+  # ---------------------------------------------------------------------------
+  security:
+    name: security (bandit)
+    runs-on: ubuntu-latest
+    # Expected ~2 min: the same uncached install plus bandit (1.8 s measured
+    # locally).
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dev toolchain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # Medium severity and above, with NO `--skip` list and NO baseline file.
+      #
+      # HISTORY, because this looks like a waiver and must not be mistaken for
+      # one. This job used to report 7 x B608 in Utility/reconciler.py, and
+      # they were REAL: _columns() returns identifiers straight out of
+      # `PRAGMA table_info(...)` on an UNTRUSTED source msgstore.db, and they
+      # were interpolated UNQUOTED into `INSERT INTO <table> (%s)`.
+      #
+      # The vulnerability was FIXED, not waived: every interpolated identifier
+      # now goes through Reconciler._q / _q_list, which double-quotes it and
+      # doubles any internal quote, so a hostile column name is only ever a
+      # name. B608 is a purely syntactic check -- it fires on the shape
+      # `"... SQL ..." % x` and cannot see the quoting -- so the 7 sites now
+      # carry a per-site `# nosec B608` naming the mitigation.
+      #
+      # Why that is safe rather than a silent pass:
+      #   * there is no global `--skip B608`, so a NEW unquoted interpolation
+      #     anywhere in the gated surface still turns this job red;
+      #   * the mitigation is backed by tests, not by the comment --
+      #     tests/test_reconciler.py::TestHostileSqlIdentifiers merges a
+      #     source whose column is literally `x"); DROP TABLE message; --`
+      #     and asserts the table survives and the value lands as data.
+      #     Measured: reverting _q to `return identifier` turns 5 of those
+      #     tests red.
+      # If you ever need to accept a B608 that is NOT mitigated, say so in the
+      # PR body and record it with `bandit ... -b bandit-baseline.json`.
+      - name: bandit
+        run: python -m bandit -r Utility wv.py --severity-level medium
+
+  # ---------------------------------------------------------------------------
+  no-coverage-escape-hatches:
+    name: no coverage escape hatches
+    runs-on: ubuntu-latest
+    # Expected < 1 min: a checkout and a handful of greps.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Coverage proves a line RAN, never that the result is CORRECT -- so the
+      # one thing the number must at least be is HONEST. This job exists
+      # because the previous pass on this repo reported "100% coverage, 102
+      # tests green" when the measured figure was 87%.
+      - name: Reject coverage and test escape hatches
+        shell: bash
+        run: |
+          status=0
+
+          echo "--- '# pragma: no cover' in the coverage-gated surface ---"
+          if grep -rnE '#[[:space:]]*pragma:[[:space:]]*no[[:space:]]+cover' Utility wv.py; then
+            echo "::error::'# pragma: no cover' is not allowed in the coverage-gated surface. It excludes a line from the denominator instead of testing it, which inflates the gate. wv.py and Utility/Utils.py both reach 100% on their 'if __name__ == \"__main__\"' guard through a runpy test, so that line is demonstrably coverable here. If a line is genuinely unreachable, state it and the reason in the PR body rather than hiding it."
+            status=1
+          else
+            echo "none"
+          fi
+
+          # NOTE on the pattern: an earlier version anchored with
+          # '@pytest\.mark\.(skip|xfail)\b', and \b does NOT match between the
+          # 'p' of "skip" and the 'i' of "skipif" -- so @pytest.mark.skipif
+          # escaped the check entirely, as did pytest.importorskip and
+          # @unittest.skip. All four dodge techniques are enumerated below.
+          echo "--- skip / skipif / xfail / importorskip / --no-cov in tests/ ---"
+          if grep -rnE '@?pytest\.mark\.(skip|skipif|xfail)|pytest\.(skip|xfail|importorskip)\(|@unittest\.(skip|skipIf|skipUnless|expectedFailure)|--no-cov' tests; then
+            echo "::error::A skip, skipif, xfail, importorskip or --no-cov was found in tests/. A dodged test is NOT-CHECKED, never green. Fix the test or the code."
+            status=1
+          else
+            echo "none"
+          fi
+
+          echo "--- '# nosec' outside the reviewed set ---"
+          # bandit nosec is legitimate for a REVIEWED false positive, but each
+          # one must name its mitigation so it stays auditable. Bare '# nosec'
+          # with no rule id and no reason is the silent-pass shape.
+          if grep -rnE '#[[:space:]]*nosec([[:space:]]*$|[[:space:]]+[^B])' Utility wv.py; then
+            echo "::error::A bare '# nosec' (no rule id / no reason) was found in the gated surface. Write '# nosec B### - <why this is not exploitable>' so the waiver can be reviewed."
+            status=1
+          fi
+          if grep -rnE '#[[:space:]]*nosec[[:space:]]+B[0-9]+[[:space:]]*$' Utility wv.py; then
+            echo "::error::A '# nosec B###' with no justification text was found. Append '- <why this is not exploitable>'."
+            status=1
+          fi
+          echo "checked"
+
+          echo "--- seal escape hatches in production code ---"
+          # The defect that cost this campaign nine restore attempts was a
+          # container whose final 16 bytes were not md5(everything before):
+          # 4 of 7 project-written files carried an all-zero seal and 3
+          # carried a DONOR file's seal. Both are now refused by
+          # Decryptor.encrypt_crypt15 unless a caller explicitly passes
+          # allow_broken_seal=True, whose only legitimate use is building a
+          # file the importer is MEANT to reject. A production builder that
+          # passed that flag would reinstate the whole defect silently, so
+          # the flag -- and the trailer= override it gates -- must not appear
+          # outside tests/ and the decryptor's own definition.
+          if grep -rn 'allow_broken_seal' --include='*.py' . \
+               | grep -vE '^\./(tests|build|dist|wmv-venv)/' \
+               | grep -v '^\./Utility/decryptor\.py:'; then
+            echo "::error::allow_broken_seal appears outside tests/ and Utility/decryptor.py. That flag exists only to build a deliberately-unimportable file for a negative test; in production it re-creates the all-zero / copied-donor seal defect the seal gate was added to stop."
+            status=1
+          else
+            echo "none"
+          fi
+          if grep -rnE '\btrailer[[:space:]]*=' --include='*.py' . \
+               | grep -vE '^\./(tests|build|dist|wmv-venv)/' \
+               | grep -v '^\./Utility/decryptor\.py:'; then
+            echo "::error::A trailer= override appears outside tests/ and Utility/decryptor.py. The final 16 bytes are COMPUTED from the finished file; overriding them is only ever a negative-test affordance."
+            status=1
+          else
+            echo "none"
+          fi
+
+          echo "--- competing coverage configs ---"
+          for f in .coveragerc setup.cfg tox.ini; do
+            if [ -f "$f" ] && grep -qE '^\[(coverage:|run\]|report\])' "$f"; then
+              echo "::error::$f carries a coverage config section. pyproject.toml [tool.coverage] is the single configuration point; two configs mean a silent precedence fight."
+              status=1
+            fi
+          done
+          echo "checked"
+
+          exit $status
+
+  # ---------------------------------------------------------------------------
+  coverage-gate:
+    name: coverage gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Measured locally: the enforcement command ran 1140 tests in 109 s (120 s
+    # wall) on Windows 11. Expected 5-8 min on a hosted runner including the
+    # uncached install; 30 min leaves about 4x headroom for the slower leg.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both are gating. The app is Windows-targeted (it ships a PyInstaller
+        # exe) but the gated modules are pure-Python + sqlite3 and the tests
+        # inject `platform` rather than branching on sys.platform, so they are
+        # expected to be portable. If the ubuntu leg ever disagrees with the
+        # windows leg that is a real portability bug, not a reason to drop a
+        # leg from the matrix.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install test toolchain
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      # 100 is declared in three places on purpose (.coverage-thresholds.json
+      # as the SSOT, pyproject [tool.coverage.report] as the mechanical gate,
+      # and the enforcement command string). This step asserts they still
+      # agree, so lowering one of them cannot quietly weaken the gate.
+      - name: Assert the coverage gate matches .coverage-thresholds.json
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys, tomllib
+
+          ssot = json.loads(pathlib.Path(".coverage-thresholds.json").read_text(encoding="utf-8"))
+          pp = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+
+          want_lines = ssot["thresholds"]["lines"]
+          want_branches = ssot["thresholds"]["branches"]
+          run = pp["tool"]["coverage"]["run"]
+          report = pp["tool"]["coverage"]["report"]
+          command = ssot["enforcement"]["command"]
+
+          errors = []
+          if report.get("fail_under") != want_lines:
+              errors.append(
+                  "pyproject [tool.coverage.report] fail_under=%r but "
+                  ".coverage-thresholds.json thresholds.lines=%r"
+                  % (report.get("fail_under"), want_lines)
+              )
+          if want_branches == 100 and run.get("branch") is not True:
+              errors.append(
+                  "thresholds.branches is 100 but pyproject "
+                  "[tool.coverage.run] branch is %r -- branch coverage is not "
+                  "being measured, so the branch threshold is unenforced"
+                  % (run.get("branch"),)
+              )
+          if "--cov-fail-under=%d" % want_lines not in command:
+              errors.append(
+                  "enforcement.command does not carry --cov-fail-under=%d: %r"
+                  % (want_lines, command)
+              )
+          if not ssot["enforcement"].get("blocking"):
+              errors.append("enforcement.blocking is not true")
+
+          for e in errors:
+              print("::error::" + e)
+          print("coverage gate declarations agree" if not errors else "MISMATCH")
+          sys.exit(1 if errors else 0)
+          PY
+
+      # Verbatim `enforcement.command` from .coverage-thresholds.json.
+      # Bare --cov takes its scope from pyproject [tool.coverage.run], so the
+      # gated surface is defined in exactly one place.
+      - name: pytest + coverage gate (100% line and branch)
+        shell: bash
+        run: python -I -X utf8 -m pytest tests/ --cov --cov-branch --cov-report=term-missing --cov-fail-under=100
+
+      # Reuses the coverage data the gate just produced; does not re-run tests.
+      # `coverage xml` honours [tool.coverage.report] fail_under too, so this
+      # is deliberately NOT given `--fail-under=0`: it is a second, independent
+      # enforcement point that would still go red if someone deleted the gate
+      # step above. Measured: exits non-zero at 15.50% vs fail_under=100.
+      - name: Emit coverage.xml
+        if: always()
+        shell: bash
+        run: python -m coverage xml -o coverage.xml
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage.xml
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    # Expected ~1 min: an 8.2 MB download, the negative control and the
+    # probes (about 1 s each locally) and the full-history scan (65 commits
+    # in 2-5 s locally).
+    timeout-minutes: 10
+    env:
+      # Pinned gitleaks release and the sha256 of its linux_x64 asset (the
+      # value the release's own checksums file lists; the install step checks
+      # it against that file AND against the downloaded bytes). A version bump
+      # changes both values and the exact-value entry for this digest in
+      # .gitleaks.toml.
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Full history: this repo is a PUBLIC fork and a secret that was
+          # committed and then removed is still a leak.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned gitleaks binary (checksum-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/gitleaks-$GITLEAKS_VERSION"
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION"
+          mkdir -p "$dir"
+          curl -sSfL --retry 3 -o "$dir/$asset" "$url/$asset"
+          curl -sSfL --retry 3 -o "$dir/checksums.txt" "$url/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          listed="$(awk -v a="$asset" '$2 == a { print $1 }' "$dir/checksums.txt")"
+          if [ "$listed" != "$GITLEAKS_SHA256" ]; then
+            echo "::error::the release's checksums file lists '$listed' for $asset, not the pinned GITLEAKS_SHA256"
+            exit 1
+          fi
+          (cd "$dir" && printf '%s  %s\n' "$GITLEAKS_SHA256" "$asset" | sha256sum -c -)
+          tar -xzf "$dir/$asset" -C "$dir" gitleaks
+          got="$("$dir/gitleaks" version)"
+          if [ "$got" != "$GITLEAKS_VERSION" ]; then
+            echo "::error::gitleaks reports version '$got', expected $GITLEAKS_VERSION"
+            exit 1
+          fi
+          echo "gitleaks $got installed; its asset matched the pinned sha256 and the release's checksums file"
+          echo "GITLEAKS_BIN=$dir/gitleaks" >> "$GITHUB_ENV"
+
+      # Runtime negative control: a scan that silently checks nothing must not
+      # be green. A throwaway repository gets a random 64-hex value (made
+      # here, never a literal) in its first commit, deleted again by its
+      # second, so only a scan of the HISTORY can see it. The same binary,
+      # config and flags as the history scan below must report it, under this
+      # repository's own rule, at the commit that added it.
+      - name: Negative control (gitleaks must report a planted value)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ctl="$RUNNER_TEMP/gitleaks-negative-control"
+          tmpl="$RUNNER_TEMP/gitleaks-control.tmpl"
+          report="$RUNNER_TEMP/gitleaks-control.txt"
+          rm -rf "$ctl" "$report"
+          mkdir -p "$ctl"
+          printf '%s\n' '{{ range . }}{{ .RuleID }}|{{ .File }}|{{ .Commit }}' '{{ end }}' > "$tmpl"
+          export GIT_AUTHOR_NAME=control GIT_AUTHOR_EMAIL=control@invalid
+          export GIT_COMMITTER_NAME=control GIT_COMMITTER_EMAIL=control@invalid
+          git -C "$ctl" init -q
+          openssl rand -hex 32 > "$ctl/planted.txt"
+          git -C "$ctl" add planted.txt
+          git -C "$ctl" commit -q -m "plant a synthetic value"
+          planted="$(git -C "$ctl" rev-parse HEAD)"
+          git -C "$ctl" rm -q planted.txt
+          git -C "$ctl" commit -q -m "delete it again"
+          if "$GITLEAKS_BIN" git "$ctl" --log-opts=HEAD --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+               --redact --no-banner --report-format template --report-template "$tmpl" --report-path "$report"; then
+            echo "::error::negative control: gitleaks reported nothing for a history that holds a planted 64-hex value"
+            exit 1
+          fi
+          if ! grep -qx "wa-e2e-key-or-hex-blob|planted.txt|$planted" "$report"; then
+            echo "::error::negative control: no wa-e2e-key-or-hex-blob finding for planted.txt at the commit that added it"
+            exit 1
+          fi
+          echo "negative control fired: wa-e2e-key-or-hex-blob on planted.txt at ${planted:0:12} (deleted again at HEAD)"
+
+      # Both states of the structural allowlists in .gitleaks.toml (plan v13
+      # 2a (c)), with random values made at run time, in a throwaway
+      # repository: a digest inside each named structure, in its named path,
+      # passes; a bare digest line in a lock file, a second digest beside a
+      # structure, the structure in another path, and a digest anywhere else
+      # must each be reported by this repository's own 64-hex rule.
+      - name: Structural-allowlist probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/gitleaks-structure-probes"
+          tmpl="$RUNNER_TEMP/gitleaks-probes.tmpl"
+          report="$RUNNER_TEMP/gitleaks-probes.txt"
+          rm -rf "$work" "$report"
+          mkdir -p "$work"
+          printf '%s\n' '{{ range . }}{{ .RuleID }}|{{ .File }}|{{ .StartLine }}' '{{ end }}' > "$tmpl"
+          cd "$work"
+          git init -q
+          h() { openssl rand -hex 32; }
+          mkdir -p tests/golden tests/other tests/fixtures/public/probe tests/fixtures/public/prose \
+            tests/fixtures/public/mixed docs
+          # PASS: a digest inside each structure, in its path
+          printf 'probe-pkg==1.0 \\\n    --hash=sha256:%s \\\n    --hash=sha256:%s\n' "$(h)" "$(h)" > requirements-probe.lock
+          printf '{\n  "name": "probe",\n  "sha256": "%s"\n}\n' "$(h)" > tests/golden/probe.json
+          printf '| file | bytes | sha256 |\n|---|---|---|\n| probe.bin | 16 | %s |\n| probe2.bin | 32 | %s |\n' \
+            "$(h)" "\`$(h)\`" > tests/fixtures/public/probe/SOURCE.md
+          # REPORT: a bare 64-hex line in a lock file, and 64-hex anywhere else
+          printf '%s\n' "$(h)" > requirements-bare.lock
+          printf '    --hash=sha256:%s %s\n' "$(h)" "$(h)" > requirements-mixed.lock
+          printf 'probe-pkg==1.0 --hash=sha256:%s\n' "$(h)" > requirements.txt
+          printf '{\n  "other": "%s"\n}\n' "$(h)" > tests/golden/other-key.json
+          printf '{"sha256": "%s", "note": "%s"}\n' "$(h)" "$(h)" > tests/golden/mixed.json
+          printf '{\n  "sha256": "%s"\n}\n' "$(h)" > tests/other/probe.json
+          printf 'Digest %s, quoted in prose.\n' "$(h)" > tests/fixtures/public/prose/SOURCE.md
+          printf '| probe.bin | see %s | %s |\n' "$(h)" "$(h)" > tests/fixtures/public/mixed/SOURCE.md
+          printf '| file | sha256 |\n|---|---|\n| probe.bin | %s |\n' "$(h)" > docs/SOURCE.md
+          printf '%s\n' "$(h)" > notes.txt
+          git add -A
+          GIT_AUTHOR_NAME=probe GIT_AUTHOR_EMAIL=probe@invalid GIT_COMMITTER_NAME=probe GIT_COMMITTER_EMAIL=probe@invalid \
+            git commit -q -m "structural allowlist probes"
+          if "$GITLEAKS_BIN" git . --log-opts=HEAD --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact --no-banner \
+               --report-format template --report-template "$tmpl" --report-path "$report"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          status=0
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::gitleaks exited $rc on the probe repository; expected 1 (the REPORT probes are findings)"
+            status=1
+          fi
+          check() {  # check <PASS|REPORT> <path>
+            n_all=$(awk -F'|' -v f="$2" '$2 == f' "$report" | wc -l)
+            n_hex=$(awk -F'|' -v f="$2" '$2 == f && $1 == "wa-e2e-key-or-hex-blob"' "$report" | wc -l)
+            if [ "$1" = PASS ] && [ "$n_all" -eq 0 ]; then ok=yes
+            elif [ "$1" = REPORT ] && [ "$n_hex" -ge 1 ]; then ok=yes
+            else ok=no; status=1; fi
+            printf '%-4s expect=%-6s findings=%s (wa-e2e-key-or-hex-blob=%s) %s\n' "$ok" "$1" "$n_all" "$n_hex" "$2"
+          }
+          check PASS requirements-probe.lock
+          check PASS tests/golden/probe.json
+          check PASS tests/fixtures/public/probe/SOURCE.md
+          check REPORT requirements-bare.lock
+          check REPORT requirements-mixed.lock
+          check REPORT requirements.txt
+          check REPORT tests/golden/other-key.json
+          check REPORT tests/golden/mixed.json
+          check REPORT tests/other/probe.json
+          check REPORT tests/fixtures/public/prose/SOURCE.md
+          check REPORT tests/fixtures/public/mixed/SOURCE.md
+          check REPORT docs/SOURCE.md
+          check REPORT notes.txt
+          if [ "$status" -ne 0 ]; then
+            echo "::error::a structural-allowlist probe did not behave as expected (see the table above)"
+          fi
+          exit "$status"
+
+      # The full history of the ref under test (for a pull request, its merge
+      # commit, so base and head), never a commit range. Every pushed branch
+      # and v* tag gets its own run (see `on:`), so each pushed ref is scanned
+      # in full and the verdict never depends on another branch. Local
+      # refs that are never pushed (refs/claude-checkpoints/) do not exist in
+      # this clone. .gitleaksignore holds the reviewed fingerprints (T1-1).
+      # --redact keeps values out of this public log; the report prints rule,
+      # file:line and commit only.
+      - name: gitleaks over the full history (pinned binary)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" != "false" ]; then
+            echo "::error::shallow clone: a full-history scan needs fetch-depth: 0"
+            exit 1
+          fi
+          tmpl="$RUNNER_TEMP/gitleaks-history.tmpl"
+          report="$RUNNER_TEMP/gitleaks-history.txt"
+          printf '%s\n' '{{ range . }}{{ .RuleID }} {{ .File }}:{{ .StartLine }} {{ .Commit }}' '{{ end }}' > "$tmpl"
+          echo "commits reachable from HEAD: $(git rev-list --count HEAD)"
+          if "$GITLEAKS_BIN" git . --log-opts=HEAD --config .gitleaks.toml --gitleaks-ignore-path .gitleaksignore \
+               --redact --no-banner --report-format template --report-template "$tmpl" --report-path "$report"; then
+            echo "no leaks in the full history of HEAD"
+          else
+            rc=$?
+            echo "::error::gitleaks exited $rc over the full history of HEAD; findings (rule, file:line, commit; values redacted):"
+            cat "$report"
+            exit 1
+          fi
+
+  # ---------------------------------------------------------------------------
+  build-exe:
+    name: build Windows exe (v* tags; pull requests as a shadow gate)
+    # v* tags: the release build, as before. Pull requests: a NEW gate in
+    # shadow (plan v13 section 2, T1-3), added by WU-0.3c. A new trigger of an
+    # existing job counts as a new gate, so on pull requests this job runs and
+    # reports but is NOT in ci-ok's needs, and no merge waits for it. It joins
+    # ci-ok's needs only after the smoke that WU-0.3d adds to it has been seen
+    # red once (on a throwaway PR, closed unmerged) and has then reported on 3
+    # consecutive PRs; the full GUI smoke arrives in WU-3.6. Until WU-0.3d the
+    # pull-request run shows that the exe builds; it does not start the exe.
+    # Branch pushes skip this job (neither a v* tag nor a pull request).
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request'
+    needs: [lint, security, no-coverage-escape-hatches, coverage-gate]
+    runs-on: windows-latest
+    # Stated, not measured (this job has never run): ~15 min for an uncached
+    # install of requirements.txt + kivy[base] + PyInstaller and a PyInstaller
+    # build of the Kivy app; 45 min leaves 3x headroom.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # WhatsAppArchiveViewer.spec is tracked: .gitignore ignores '*.spec' but
+      # re-includes this one file ('!WhatsAppArchiveViewer.spec'). The check
+      # asks git, so the spec must be committed in the commit under test, not
+      # merely present on disk, and it must also be checked out for the build.
+      # If either is false, fail here with a usable message rather than letting
+      # PyInstaller die on a missing file.
+      - name: Assert the PyInstaller spec is committed
+        shell: bash
+        run: |
+          set -euo pipefail
+          committed="$(git ls-files -- '*.spec')"
+          echo "committed .spec files: ${committed:-none}"
+          if ! grep -qxF 'WhatsAppArchiveViewer.spec' <<< "$committed" || [ ! -f WhatsAppArchiveViewer.spec ]; then
+            echo "::error::WhatsAppArchiveViewer.spec is not committed (or not checked out), so this build cannot be reproduced. .gitignore ignores '*.spec'; keep its exception (a '!WhatsAppArchiveViewer.spec' line) and commit the spec."
+            exit 1
+          fi
+          echo "spec committed and checked out"
+
+      # The exe bundles the full Kivy GUI (the spec's entry point is main.py),
+      # so unlike every gate above this job DOES need requirements.txt.
+      # kivy[base] is added explicitly because on Windows the SDL2/glew/angle
+      # binaries come from that extra, and requirements.txt only asks for
+      # bare `Kivy>=2.3.0`.
+      - name: Install runtime + build deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "kivy[base]>=2.3.0" pyinstaller
+
+      - name: PyInstaller build
+        run: python -m PyInstaller WhatsAppArchiveViewer.spec --noconfirm --clean
+
+      - name: Smoke-check the build produced an exe
+        shell: bash
+        run: |
+          test -f "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
+          ls -l "dist/WhatsAppArchiveViewer/WhatsAppArchiveViewer.exe"
+
+      # The release artifact, on v* tags only. A pull-request run is a build
+      # check and uploads nothing: there `github.ref_name` is `<number>/merge`,
+      # and upload-artifact refuses an artifact name that contains a '/'.
+      - name: Upload the exe (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WhatsAppArchiveViewer-${{ github.ref_name }}
+          path: dist/WhatsAppArchiveViewer/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  ci-ok:
+    name: ci-ok
+    # The one aggregate check (plan v13 section 2, T1-3). The ruleset that
+    # Phase 7 puts on main requires this check, so it must never be green by
+    # accident:
+    #   * `if: always()`: it runs even when a needed job failed or was
+    #     cancelled. A plain dependent job is skipped then, and GitHub reports
+    #     a skipped job as "Success", which a required check would let through.
+    #   * `needs:` lists exactly the pull-request-time jobs of this workflow
+    #     that existed before WU-0.3c: lint, security,
+    #     no-coverage-escape-hatches, coverage-gate and secret-scan. A NEW
+    #     gate (a new job, or a new trigger of an existing job) starts in
+    #     shadow, outside these needs: it runs and reports, and it joins them
+    #     only after it has been seen red once (on a throwaway PR, closed
+    #     unmerged) and has then reported on 3 consecutive PRs (T1-3). The
+    #     shadow gate today is build-exe on pull requests; it joins once the
+    #     smoke that WU-0.3d adds to it has passed that bar.
+    #   * Scheduled and release jobs (scheduled.yml, release.yml) never feed
+    #     it (O-13); `needs:` cannot name a job of another workflow.
+    #   * The step checks each needed job's result by name: `success` passes;
+    #     `skipped` passes only for a job listed in SKIP_ALLOWED for this
+    #     event; failure, cancelled or anything else fails, and so does an
+    #     empty or unreadable set of results. tests/test_ci_aggregate.py runs
+    #     this step's Python on synthetic results in both states.
+    if: always()
+    needs: [lint, security, no-coverage-escape-hatches, coverage-gate, secret-scan]
+    runs-on: ubuntu-latest
+    # Expected well under 1 min: no checkout, no install, one short script on
+    # the runner's own python3.
+    timeout-minutes: 5
+    # It checks out nothing and calls no API, so its token gets no scope.
+    permissions: {}
+    steps:
+      - name: Check the result of every needed job
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          # Space-separated job:event pairs, each a needed job that may be
+          # `skipped` on that event because its own `if:` excludes the event.
+          # Empty: every needed job runs on every event of this workflow.
+          SKIP_ALLOWED: ""
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          try:
+              needs = json.loads(os.environ.get("NEEDS_JSON", ""))
+          except ValueError:
+              needs = None
+          if not isinstance(needs, dict) or not needs:
+              print(
+                  "::error::ci-ok: no needed-job results arrived (NEEDS_JSON is"
+                  " unset, empty or not a JSON object), and a check that"
+                  " checked nothing is never green"
+              )
+              sys.exit(1)
+
+          problems = []
+          allowed = set()
+          for entry in os.environ.get("SKIP_ALLOWED", "").split():
+              match = re.fullmatch(r"([A-Za-z_][\w-]*):([a-z_]+)", entry)
+              if match is None:
+                  problems.append("SKIP_ALLOWED entry %r is not job:event" % entry)
+              elif match.group(1) not in needs:
+                  problems.append(
+                      "SKIP_ALLOWED names %s, which ci-ok does not need" % match.group(1)
+                  )
+              elif match.group(2) == event:
+                  allowed.add(match.group(1))
+
+          for job in sorted(needs):
+              record = needs[job]
+              result = record.get("result") if isinstance(record, dict) else None
+              if result == "success":
+                  verdict = "ok"
+              elif result == "skipped" and job in allowed:
+                  verdict = "ok (its own condition excludes %s events)" % event
+              else:
+                  verdict = "NOT OK"
+                  problems.append("%s did not succeed (result: %s)" % (job, result))
+              print("%-28s %-10s %s" % (job, result, verdict))
+
+          for problem in problems:
+              print("::error::ci-ok: " + problem)
+          if problems:
+              sys.exit(1)
+          print("ci-ok: all %d needed jobs passed" % len(needs))
+          PY

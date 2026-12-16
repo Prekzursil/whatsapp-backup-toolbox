@@ -22,7 +22,14 @@ class AbstractDatabase(ABC):
         self.schema: dict = schema  # a simple map between the (tables, attributes) used in the code and their real
         # in the database, see the `check_database_schema` method for more details
 
-        msgstore_con = sqlite3.connect(self.msgstore, check_same_thread=False)
+        if isinstance(msgstore, (bytes, bytearray)):
+            # In-memory store (e.g. a crypt14/crypt15 backup decrypted by
+            # Utility.decryptor): load the raw SQLite bytes into an
+            # anonymous in-memory database -- nothing is ever written to disk.
+            msgstore_con = sqlite3.connect(":memory:", check_same_thread=False)
+            msgstore_con.deserialize(bytes(msgstore))
+        else:
+            msgstore_con = sqlite3.connect(self.msgstore, check_same_thread=False)
         msgstore_con.row_factory = lambda c, r: dict([(col[0], r[idx]) for idx, col in enumerate(c.description)])
         self.msgstore_cursor = msgstore_con.cursor()
         if wa is not None:

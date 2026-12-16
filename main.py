@@ -90,7 +90,9 @@ from kivy.resources import resource_add_path
 from kivy import Config
 from kivy.core.window import Window
 
-resolution = Window.size
+# Window is None when Kivy has no window provider (KIVY_WINDOW=mock, or a
+# headless host): fall back to a sane default instead of crashing at import.
+resolution = Window.size if Window is not None else (600, 900)
 height = int(resolution[1] * 0.9)
 # width = str(int(resolution[0]/3))
 
@@ -106,16 +108,30 @@ screens = View.screens.screens
 
 
 class WhatsAppArchiveViewer(MDApp):
-    KV_DIRS = [os.path.join(os.getcwd(), "View")]
+    # Resolved from __file__, not os.getcwd(): the .kv rules must load even
+    # when the app is started from another working directory (`wv.py view`
+    # launches it with the archive path as argv[1]).
+    KV_DIRS = [os.path.join(APP_DIR, "View")]
     version = __version__
     g_page = __github__
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.msgstore_file = None
+        # Raw SQLite bytes of an in-memory-decrypted crypt12/14/15 store
+        # (set by the login flow); when set they take priority over
+        # msgstore_file in load_db().
+        self.msgstore_bytes = None
         self.wa_file = None
         self.wp_dir = None
+        # Optional plaintext phone msgstore, compared against the archive on
+        # the gap screen.
+        self.phone_file = None
         self.key = None
+        # Model.archive_session.DecryptedStore handles owning whatever
+        # plaintext this session produced; released on logout and on exit.
+        self.active_store = None
+        self.active_wa_store = None
 
         self.default_settings = {
             'general_font': 'assets/fonts/Cairo.ttf',
@@ -150,11 +166,61 @@ class WhatsAppArchiveViewer(MDApp):
 
         self.screens_manager = MDScreenManager()
 
+    # -- decrypted-plaintext lifetime --------------------------------------
+
+    def adopt_store(self, store, wa_store=None):
+        """Take ownership of a freshly opened store, releasing the previous one.
+
+        At most one session's plaintext exists at a time: the old store's
+        private temporary file (if it had one) is shredded before the new one
+        is installed.
+
+        Args:
+            store: ``Model.archive_session.DecryptedStore`` for the msgstore.
+            wa_store: Optional handle for a decrypted ``wa.db``.
+
+        Returns:
+            The adopted msgstore handle.
+        """
+        self.release_store()
+        self.active_store = store
+        self.active_wa_store = wa_store
+        payload = store.payload()
+        if isinstance(payload, (bytes, bytearray)):
+            self.msgstore_bytes = payload
+            self.msgstore_file = store.source_path or self.msgstore_file
+        else:
+            self.msgstore_bytes = None
+            self.msgstore_file = payload
+        return store
+
+    def release_store(self):
+        """Destroy any plaintext this session owns.  Safe to call repeatedly.
+
+        Returns:
+            How many handles were released.
+        """
+        released = 0
+        for attribute in ("active_store", "active_wa_store"):
+            handle = getattr(self, attribute, None)
+            if handle is not None:
+                handle.cleanup()
+                setattr(self, attribute, None)
+                released += 1
+        self.msgstore_bytes = None
+        return released
+
+    def on_stop(self):
+        """Kivy shutdown hook: never leave a decrypted database behind."""
+        self.release_store()
+
     def load_db(self):
         version = self.db_version
         db_module = f'dbs.{version}.db'
         db = importlib.import_module(db_module, package=None)
-        self.db = db.Database(self.msgstore_file, self.wa_file)
+        # A decrypted-in-memory store (bytes) wins over the file path.
+        msgstore = self.msgstore_bytes if self.msgstore_bytes is not None else self.msgstore_file
+        self.db = db.Database(msgstore, self.wa_file)
         # checking schema, it will fail if the database schema is not supported
         self.db.check_database_schema()
 

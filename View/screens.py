@@ -9,6 +9,9 @@ from Controller.main_screen import MainScreenController
 from Model.chat_screen import ChatScreenModel
 from Controller.chat_screen import ChatScreenController
 
+from Model.gap_screen import GapScreenModel
+from Controller.gap_screen import GapScreenController
+
 screens = {
     "login screen": {
         "model": LoginScreenModel,
@@ -21,5 +24,9 @@ screens = {
     "chat screen": {
         "model": ChatScreenModel,
         "controller": ChatScreenController,
+    },
+    "gap screen": {
+        "model": GapScreenModel,
+        "controller": GapScreenController,
     },
 }

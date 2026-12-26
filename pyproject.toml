@@ -30,7 +30,7 @@ dependencies = [
     "multitasking~=0.0.11",
     "javaobj-py3==0.6.1",
     "pycryptodomex==3.24.2",
-    "protobuf==7.36.2",
+    "protobuf==7.37.1",
     "emoji"
 ]
 
